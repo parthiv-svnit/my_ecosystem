@@ -16,14 +16,11 @@ from PIL import Image, ImageOps, ImageFilter
 COMMAND_PORT = 5000
 VIDEO_PORT = 5001
 SENSITIVITY = 1.5 
-# TARGET: 60 FPS Video, 144Hz Cursor
-FRAME_TIME = 1 / 60 
-CURSOR_RATE = 1 / 144 
-
-# Stream Resolution (720p ensures 60fps on WiFi)
-STREAM_WIDTH = 1280
+FRAME_TIME = 1 / 60     # 60 FPS Video
+CURSOR_RATE = 1 / 144   # 144Hz Cursor Updates
+STREAM_WIDTH = 1280     # 720p for low latency
 STREAM_HEIGHT = 720
-JPEG_QUALITY = 60
+JPEG_QUALITY = 65
 
 # Performance tweaks
 pyautogui.PAUSE = 0
@@ -52,10 +49,10 @@ class CURSORINFO(ctypes.Structure):
 
 DIB_RGB_COLORS = 0
 
-def add_high_contrast_outline(img):
+def add_high_visibility_outline(img):
     """
-    Robust Outline: Uses MaxFilter to dilate the alpha channel, creating
-    a thick white border behind the original cursor.
+    Creates a thick BLACK outline behind the cursor.
+    Combined with a WHITE cursor body, this ensures visibility on any background.
     """
     try:
         if img.mode != 'RGBA': img = img.convert('RGBA')
@@ -63,18 +60,16 @@ def add_high_contrast_outline(img):
         # 1. Extract Alpha
         r, g, b, a = img.split()
         
-        # 2. Dilate Alpha (Grow the shape by 1-2 pixels)
-        # 3x3 MaxFilter expands the shape by 1 pixel in all directions
-        dilated_alpha = a.filter(ImageFilter.MaxFilter(3)) 
+        # 2. Dilate Alpha (Grow the shape)
+        # Increased to 5 for a thicker, more visible border
+        dilated_alpha = a.filter(ImageFilter.MaxFilter(5)) 
         
-        # 3. Create White Background for the Outline
-        outline = Image.new('RGBA', img.size, (255, 255, 255, 0))
-        
-        # 4. Apply dilated alpha to white image (making it a white silhouette)
+        # 3. Create BLACK Background for the Outline
+        # (0, 0, 0) = Black
+        outline = Image.new('RGBA', img.size, (0, 0, 0, 0))
         outline.putalpha(dilated_alpha)
         
-        # 5. Paste original cursor ON TOP of white silhouette
-        # This ensures the black I-beam stays black, but gets a white glowing border
+        # 4. Paste original cursor ON TOP
         final = Image.alpha_composite(outline, img)
         return final
     except: 
@@ -87,32 +82,40 @@ def get_cursor_bitmap(hCursor):
         hdc = user32.GetDC(None)
         mem_dc = gdi32.CreateCompatibleDC(hdc)
         h_bitmap = icon_info.hbmColor if icon_info.hbmColor else icon_info.hbmMask
+        
         bmp_header = BITMAPINFOHEADER()
         bmp_header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         gdi32.GetDIBits(mem_dc, h_bitmap, 0, 0, None, ctypes.byref(bmp_header), DIB_RGB_COLORS)
+        
         width = bmp_header.biWidth
         height = abs(bmp_header.biHeight)
         bmp_header.biHeight = -height
         bmp_header.biPlanes = 1; bmp_header.biBitCount = 32; bmp_header.biCompression = 0
+        
         buffer = ctypes.create_string_buffer(width * height * 4)
         gdi32.GetDIBits(mem_dc, h_bitmap, 0, height, buffer, ctypes.byref(bmp_header), DIB_RGB_COLORS)
         img = Image.frombytes("RGBA", (width, height), buffer, "raw", "BGRA")
         
-        if not icon_info.hbmColor: # Monochrome handling
+        if not icon_info.hbmColor: # Monochrome handling (like I-Beam)
             real_height = height // 2
             and_mask = img.crop((0, 0, width, real_height))
             xor_mask = img.crop((0, real_height, width, height))
             and_data = and_mask.getdata(); xor_data = xor_mask.getdata()
             new_data = []
             for i in range(len(and_data)):
-                if and_data[i][0] > 128: new_data.append((0,0,0,0)) # Transparent
-                elif xor_data[i][0] > 128: new_data.append((255, 255, 255, 255)) # White
-                else: new_data.append((0, 0, 0, 255)) # Black
+                # Force visibility logic:
+                if and_data[i][0] > 128: 
+                    new_data.append((0,0,0,0)) # Transparent
+                else:
+                    # If it's a cursor pixel (inverted or black), force it to WHITE.
+                    # The outline function will add the black border.
+                    new_data.append((255, 255, 255, 255)) 
+            
             img = Image.new("RGBA", (width, real_height))
             img.putdata(new_data)
         
-        # ALWAYS apply outline to ensure visibility
-        img = add_high_contrast_outline(img)
+        # Apply the thick black outline
+        img = add_high_visibility_outline(img)
             
         user32.ReleaseDC(None, hdc); gdi32.DeleteDC(mem_dc)
         if icon_info.hbmColor: gdi32.DeleteObject(icon_info.hbmColor)
@@ -148,21 +151,16 @@ def handle_command_client(client_socket):
                 parts = cmd.split(':')
                 action = parts[0]
                 val = parts[1]
-                
                 if action == "MOVE": 
                     c = val.split(',')
                     pyautogui.moveRel(float(c[0])*SENSITIVITY, float(c[1])*SENSITIVITY)
                 elif action == "MOVETO": 
                     c = val.split(',')
-                    tx = int(float(c[0]) * w)
-                    ty = int(float(c[1]) * h)
+                    tx = int(float(c[0]) * w); ty = int(float(c[1]) * h)
                     pyautogui.moveTo(tx, ty)
-                elif action == "CLICK": 
-                    pyautogui.click(button=val.lower())
-                elif action == "SCROLL": 
-                    pyautogui.scroll(int(float(val)))
-                elif action == "TYPE": 
-                    pyautogui.write(val)
+                elif action == "CLICK": pyautogui.click(button=val.lower())
+                elif action == "SCROLL": pyautogui.scroll(int(float(val)))
+                elif action == "TYPE": pyautogui.write(val)
     except: pass
     finally: client_socket.close()
 
@@ -171,7 +169,7 @@ def send_packet(sock, p_type, data):
     except: pass
 
 def handle_video_client(client_socket):
-    print(f"[+] Client Connected - High FPS Mode")
+    print(f"[+] Client Connected - High Visibility Mode")
     socket_lock = threading.Lock()
     running = threading.Event(); running.set()
 
@@ -209,11 +207,9 @@ def handle_video_client(client_socket):
                     sct_img = sct.grab(monitor)
                     img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
                     
-                    # Optimized Resize: Downscale to 720p for speed/bandwidth
                     if img.height != STREAM_HEIGHT:
                         ratio = STREAM_HEIGHT / img.height
                         new_width = int(img.width * ratio)
-                        # NEAREST is fastest, BILINEAR is smoother. Using NEAREST for 60FPS.
                         img = img.resize((new_width, STREAM_HEIGHT), Image.Resampling.NEAREST)
                     
                     buf = io.BytesIO()
@@ -230,7 +226,7 @@ def handle_video_client(client_socket):
 
 def start_server():
     setup_adb_tunnel()
-    print(f"Server Running | 60 FPS Video | 144Hz Cursor")
+    print(f"Server Running | 60 FPS Video | Smooth Cursor | High Vis")
     
     def serve(port, handler):
         try:
@@ -240,7 +236,7 @@ def start_server():
             while True:
                 c, _ = s.accept()
                 threading.Thread(target=handler, args=(c,), daemon=True).start()
-        except Exception as e: print(f"Port {port} error: {e}")
+        except: pass
 
     threading.Thread(target=serve, args=(COMMAND_PORT, handle_command_client), daemon=True).start()
     threading.Thread(target=serve, args=(VIDEO_PORT, handle_video_client), daemon=True).start()

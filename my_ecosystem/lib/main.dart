@@ -49,7 +49,7 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
           children: [
             const Icon(Icons.desktop_windows, size: 80, color: Colors.blueAccent),
             const SizedBox(height: 20),
-            const Text("Remote Desktop 60 FPS", style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+            const Text("Remote Desktop Smooth", style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
             const SizedBox(height: 30),
             SizedBox(
               width: 250,
@@ -189,9 +189,6 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 ? const CircularProgressIndicator()
                 : LayoutBuilder(
                     builder: (context, constraints) {
-                      // Logic assumes server sends aspect ratio info implicitly via image
-                      // But we calculate bounds to map cursor correctly.
-                      // Defaulting to 16:9 as common PC ratio
                       double videoRatio = 16 / 9;
                       double screenRatio = constraints.maxWidth / constraints.maxHeight;
                       
@@ -218,11 +215,14 @@ class _RemoteScreenState extends State<RemoteScreen> {
                             fit: BoxFit.contain,
                             width: constraints.maxWidth,
                             height: constraints.maxHeight,
-                            filterQuality: FilterQuality.low, // Optimization for high FPS
+                            filterQuality: FilterQuality.low,
                           ),
 
+                          // === SMOOTH CURSOR ANIMATION ===
                           if (_cursorImage != null)
-                            Positioned(
+                            AnimatedPositioned(
+                              duration: const Duration(milliseconds: 30), // Smooths out jitter
+                              curve: Curves.linear, // Keep linear for tracking
                               left: offsetX + (_cursorPos.dx * renderW) - _cursorHotspot.dx,
                               top: offsetY + (_cursorPos.dy * renderH) - _cursorHotspot.dy,
                               child: IgnorePointer(
