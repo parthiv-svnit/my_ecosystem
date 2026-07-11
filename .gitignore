@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# IDEs and Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Project specific output
+graphify-out/
+
+# Massive size folders for this specific project (Flutter/Dart inside my_ecosystem)
+my_ecosystem/build/
+my_ecosystem/.dart_tool/
+my_ecosystem/windows/flutter/ephemeral/
+my_ecosystem/linux/flutter/ephemeral/
+my_ecosystem/macos/Flutter/ephemeral/
+my_ecosystem/android/.gradle/

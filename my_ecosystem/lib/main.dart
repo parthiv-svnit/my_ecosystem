@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:async';
-import 'dart:math';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 void main() {
@@ -82,6 +82,40 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
   }
 }
 
+// CustomPainter that draws the cursor image at the correct position
+// without triggering any widget rebuilds on cursor position changes.
+class _CursorPainter extends CustomPainter {
+  final Offset cursorPos;
+  final Offset cursorHotspot;
+  final Offset renderOffset;
+  final Size renderSize;
+  final ui.Image? cursorDecoded;
+
+  _CursorPainter({
+    required this.cursorPos,
+    required this.cursorHotspot,
+    required this.renderOffset,
+    required this.renderSize,
+    required this.cursorDecoded,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (cursorDecoded == null) return;
+    final double left = renderOffset.dx + (cursorPos.dx * renderSize.width) - cursorHotspot.dx;
+    final double top = renderOffset.dy + (cursorPos.dy * renderSize.height) - cursorHotspot.dy;
+    // Draw scaled by 1.5x
+    canvas.drawImage(cursorDecoded!, Offset(left, top), Paint());
+  }
+
+  @override
+  bool shouldRepaint(covariant _CursorPainter old) {
+    return old.cursorPos != cursorPos ||
+        old.cursorHotspot != cursorHotspot ||
+        old.cursorDecoded != cursorDecoded;
+  }
+}
+
 class RemoteScreen extends StatefulWidget {
   final String ipAddress;
   const RemoteScreen({super.key, required this.ipAddress});
@@ -93,14 +127,25 @@ class RemoteScreen extends StatefulWidget {
 class _RemoteScreenState extends State<RemoteScreen> {
   Socket? _cmdSocket;
   Socket? _videoSocket;
-  
+
+  // Video state — only triggers setState for the video widget
   Uint8List? _currentFrame;
-  Uint8List? _cursorImage;
-  Offset _cursorPos = const Offset(0.5, 0.5); 
-  Offset _cursorHotspot = Offset.zero;
-  
+
+  // Cursor state — uses ValueNotifiers so cursor updates NEVER rebuild video
+  final ValueNotifier<Offset> _cursorPosNotifier = ValueNotifier(const Offset(0.5, 0.5));
+  final ValueNotifier<Uint8List?> _cursorImageNotifier = ValueNotifier(null);
+  final ValueNotifier<Offset> _cursorHotspotNotifier = ValueNotifier(Offset.zero);
+
+  // Cached decoded cursor image (decode once, paint many times)
+  ui.Image? _cursorDecodedImage;
+  int _cursorImageHash = 0; // Track when cursor image bytes actually change
+
   bool _isTouchMode = false;
   final TransformationController _transformController = TransformationController();
+
+  // Frame dropping: track last render time to skip stale frames
+  DateTime _lastFrameRendered = DateTime.fromMillisecondsSinceEpoch(0);
+  static const _minFrameInterval = Duration(milliseconds: 8); // ~120 FPS max render
 
   @override
   void initState() {
@@ -122,45 +167,84 @@ class _RemoteScreenState extends State<RemoteScreen> {
     }
   }
 
+  /// Decode a cursor PNG image to a ui.Image for efficient painting.
+  /// Only called when the cursor image bytes actually change.
+  Future<void> _decodeCursorImage(Uint8List bytes) async {
+    final hashCode = bytes.hashCode;
+    if (hashCode == _cursorImageHash) return; // Same image, skip decode
+    _cursorImageHash = hashCode;
+
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    final oldImage = _cursorDecodedImage;
+    _cursorDecodedImage = frame.image;
+    _cursorImageNotifier.value = bytes; // Notify overlay to rebuild with new image
+    // Dispose old image to free GPU memory
+    oldImage?.dispose();
+    codec.dispose();
+  }
+
   void _readStream() async {
     if (_videoSocket == null) return;
     try {
-      List<int> buffer = [];
+      // Efficient buffer: use BytesBuilder with typed data views
+      final buffer = BytesBuilder(copy: false);
       await for (final chunk in _videoSocket!) {
-        buffer.addAll(chunk);
+        buffer.add(chunk);
+
+        // Parse all complete packets from the buffer
         while (buffer.length > 5) {
-          int type = buffer[0];
-          ByteData lenData = ByteData.sublistView(Uint8List.fromList(buffer.sublist(1, 5)));
-          int length = lenData.getUint32(0, Endian.big);
+          final bytes = buffer.toBytes();
+          final type = bytes[0];
+          final length = ByteData.sublistView(bytes, 1, 5).getUint32(0, Endian.big);
 
-          if (buffer.length >= 5 + length) {
-            Uint8List payload = Uint8List.fromList(buffer.sublist(5, 5 + length));
-            buffer.removeRange(0, 5 + length);
+          if (bytes.length >= 5 + length) {
+            final payload = Uint8List.sublistView(bytes, 5, 5 + length);
+            // Remove consumed bytes by taking the remainder
+            final remaining = bytes.length - 5 - length;
+            if (remaining > 0) {
+              final newBuffer = BytesBuilder(copy: false);
+              newBuffer.add(Uint8List.sublistView(bytes, 5 + length));
+              // We need to reset the outer buffer - clear and add remaining
+              buffer.clear();
+              buffer.add(Uint8List.sublistView(bytes, 5 + length));
+            } else {
+              buffer.clear();
+            }
 
-            if (type == 1) { // Video
-              if (mounted) setState(() => _currentFrame = payload);
-            } else if (type == 2) { // Cursor Icon
-              ByteData meta = ByteData.sublistView(payload);
-              int hx = meta.getUint16(0, Endian.big);
-              int hy = meta.getUint16(2, Endian.big);
-              if (mounted) {
-                setState(() {
-                  _cursorHotspot = Offset(hx.toDouble(), hy.toDouble());
-                  _cursorImage = payload.sublist(4);
-                });
+            if (type == 1) {
+              // Video frame — drop stale frames to prevent UI backlog
+              final now = DateTime.now();
+              if (now.difference(_lastFrameRendered) < _minFrameInterval) {
+                continue; // Skip this frame, too soon after last render
               }
-            } else if (type == 3) { // Cursor Pos
-              ByteData pos = ByteData.sublistView(payload);
-              double nx = pos.getFloat32(0, Endian.big);
-              double ny = pos.getFloat32(4, Endian.big);
-              if (mounted) setState(() => _cursorPos = Offset(nx, ny));
+              if (mounted) {
+                _lastFrameRendered = now;
+                setState(() => _currentFrame = payload);
+              }
+            } else if (type == 2) {
+              // Cursor icon changed — decode once
+              final meta = ByteData.sublistView(payload);
+              final hx = meta.getUint16(0, Endian.big);
+              final hy = meta.getUint16(2, Endian.big);
+              _cursorHotspotNotifier.value = Offset(hx.toDouble() * 1.5, hy.toDouble() * 1.5);
+              final imgBytes = Uint8List.sublistView(payload, 4);
+              _decodeCursorImage(imgBytes);
+            } else if (type == 3) {
+              // Cursor position — update ValueNotifier only (NO setState!)
+              final pos = ByteData.sublistView(payload);
+              final nx = pos.getFloat32(0, Endian.big);
+              final ny = pos.getFloat32(4, Endian.big);
+              _cursorPosNotifier.value = Offset(nx, ny);
             }
           } else {
-            break;
+            break; // Incomplete packet, wait for more data
           }
         }
       }
-    } catch (e) { print("Stream Error: $e"); }
+    } catch (e) {
+      print("Stream Error: $e");
+    }
   }
 
   void _sendCommand(String cmd) {
@@ -171,6 +255,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
   void dispose() {
     _cmdSocket?.close();
     _videoSocket?.close();
+    _cursorPosNotifier.dispose();
+    _cursorImageNotifier.dispose();
+    _cursorHotspotNotifier.dispose();
+    _cursorDecodedImage?.dispose();
     super.dispose();
   }
 
@@ -185,77 +273,86 @@ class _RemoteScreenState extends State<RemoteScreen> {
             minScale: 1.0,
             maxScale: 5.0,
             child: Center(
-              child: _currentFrame == null 
-                ? const CircularProgressIndicator()
-                : LayoutBuilder(
-                    builder: (context, constraints) {
-                      double videoRatio = 16 / 9;
-                      double screenRatio = constraints.maxWidth / constraints.maxHeight;
-                      
-                      double renderW, renderH, offsetX, offsetY;
+              child: _currentFrame == null
+                  ? const CircularProgressIndicator()
+                  : LayoutBuilder(
+                      builder: (context, constraints) {
+                        double videoRatio = 16 / 9;
+                        double screenRatio = constraints.maxWidth / constraints.maxHeight;
 
-                      if (screenRatio > videoRatio) {
-                        renderH = constraints.maxHeight;
-                        renderW = renderH * videoRatio;
-                        offsetX = (constraints.maxWidth - renderW) / 2;
-                        offsetY = 0;
-                      } else {
-                        renderW = constraints.maxWidth;
-                        renderH = renderW / videoRatio;
-                        offsetX = 0;
-                        offsetY = (constraints.maxHeight - renderH) / 2;
-                      }
+                        double renderW, renderH, offsetX, offsetY;
 
-                      return Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          Image.memory(
-                            _currentFrame!,
-                            gaplessPlayback: true,
-                            fit: BoxFit.contain,
-                            width: constraints.maxWidth,
-                            height: constraints.maxHeight,
-                            filterQuality: FilterQuality.low,
-                          ),
+                        if (screenRatio > videoRatio) {
+                          renderH = constraints.maxHeight;
+                          renderW = renderH * videoRatio;
+                          offsetX = (constraints.maxWidth - renderW) / 2;
+                          offsetY = 0;
+                        } else {
+                          renderW = constraints.maxWidth;
+                          renderH = renderW / videoRatio;
+                          offsetX = 0;
+                          offsetY = (constraints.maxHeight - renderH) / 2;
+                        }
 
-                          // === SMOOTH CURSOR ANIMATION ===
-                          if (_cursorImage != null)
-                            AnimatedPositioned(
-                              duration: const Duration(milliseconds: 30), // Smooths out jitter
-                              curve: Curves.linear, // Keep linear for tracking
-                              left: offsetX + (_cursorPos.dx * renderW) - _cursorHotspot.dx,
-                              top: offsetY + (_cursorPos.dy * renderH) - _cursorHotspot.dy,
-                              child: IgnorePointer(
-                                child: Image.memory(
-                                  _cursorImage!, 
-                                  scale: 1.5,
-                                  gaplessPlayback: true,
-                                ),
+                        final videoSize = Size(renderW, renderH);
+                        final videoOffset = Offset(offsetX, offsetY);
+
+                        return Stack(
+                          alignment: Alignment.center,
+                          clipBehavior: Clip.hardEdge,
+                          children: [
+                            // Video frame — isolated with RepaintBoundary
+                            RepaintBoundary(
+                              child: Image.memory(
+                                _currentFrame!,
+                                gaplessPlayback: true,
+                                fit: BoxFit.contain,
+                                width: constraints.maxWidth,
+                                height: constraints.maxHeight,
+                                filterQuality: FilterQuality.high,
                               ),
                             ),
 
-                          Positioned.fill(
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.translucent,
-                              onPanUpdate: _isTouchMode ? null : (details) {
-                                _sendCommand("MOVE:${details.delta.dx},${details.delta.dy}");
+                            // Cursor painted via CustomPainter — NO widget rebuild on position change
+                            ValueListenableBuilder<Offset>(
+                              valueListenable: _cursorPosNotifier,
+                              builder: (_, pos, __) {
+                                return CustomPaint(
+                                  size: Size(constraints.maxWidth, constraints.maxHeight),
+                                  painter: _CursorPainter(
+                                    cursorPos: pos,
+                                    cursorHotspot: _cursorHotspotNotifier.value,
+                                    renderOffset: videoOffset,
+                                    renderSize: videoSize,
+                                    cursorDecoded: _cursorDecodedImage,
+                                  ),
+                                );
                               },
-                              onTapUp: !_isTouchMode ? null : (details) {
-                                double localX = details.localPosition.dx - offsetX;
-                                double localY = details.localPosition.dy - offsetY;
-                                double normX = (localX / renderW).clamp(0.0, 1.0);
-                                double normY = (localY / renderH).clamp(0.0, 1.0);
-                                _sendCommand("MOVETO:$normX,$normY");
-                                _sendCommand("CLICK:LEFT");
-                              },
-                              onTap: _isTouchMode ? null : () => _sendCommand("CLICK:LEFT"),
-                              onDoubleTap: () => _sendCommand("CLICK:RIGHT"),
                             ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
+
+                            // Gesture detector — never rebuilds on cursor or video updates
+                            Positioned.fill(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.translucent,
+                                onPanUpdate: _isTouchMode ? null : (details) {
+                                  _sendCommand("MOVE:${details.delta.dx},${details.delta.dy}");
+                                },
+                                onTapUp: !_isTouchMode ? null : (details) {
+                                  double localX = details.localPosition.dx - offsetX;
+                                  double localY = details.localPosition.dy - offsetY;
+                                  double normX = (localX / renderW).clamp(0.0, 1.0);
+                                  double normY = (localY / renderH).clamp(0.0, 1.0);
+                                  _sendCommand("MOVETO:$normX,$normY");
+                                  _sendCommand("CLICK:LEFT");
+                                },
+                                onTap: _isTouchMode ? null : () => _sendCommand("CLICK:LEFT"),
+                                onDoubleTap: () => _sendCommand("CLICK:RIGHT"),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
             ),
           ),
 

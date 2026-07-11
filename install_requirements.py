@@ -10,7 +10,7 @@ def install_libraries():
     print(f"Using Python found at: {python_exe}")
     
     # List of required libraries
-    packages = ["pyautogui", "mss", "pillow", "psutil"]
+    packages = ["pyautogui", "mss", "pillow", "psutil", "opencv-python", "numpy"]
     
     print("\nStarting installation... (This may take a minute)\n")
     
