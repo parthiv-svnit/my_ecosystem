@@ -123,6 +123,10 @@ class Node {
   UsbProbe? usb;
 
   final Map<String, Nearby> nearby = {};
+
+  /// How long a device counts as "on this network" after we last heard from it
+  /// (scans run every 6 s; phones on Wi-Fi power save miss some).
+  static const nearbyTtl = Duration(seconds: 45);
   final Map<String, int> tunnels = {}; // peerId -> local tunnel port (remote route)
   /// Route chosen by the user (Local wired / Local wireless / Remote). Channels
   /// only use that route, so Local and Remote really are separate.
@@ -168,7 +172,11 @@ class Node {
     _proxy!.listen(_onProxyClient);
 
     if (cfg.discovery) {
-      _discovery = Discovery(info: _discoveryInfo, onFound: _onNearby);
+      _discovery = Discovery(
+        info: _discoveryInfo,
+        onFound: _onNearby,
+        knownAddresses: () => store.peers.values.expand((p) => p.addresses.take(2)),
+      );
       try {
         await _discovery!.start();
       } catch (_) {
@@ -195,7 +203,7 @@ class Node {
       // expire devices that stopped answering
       final now = DateTime.now();
       final before = nearby.length;
-      nearby.removeWhere((_, n) => now.difference(n.seen) > const Duration(seconds: 20));
+      nearby.removeWhere((_, n) => now.difference(n.seen) > nearbyTtl);
       if (nearby.length != before) _stateChanged();
     });
     _stateChanged();
@@ -219,6 +227,9 @@ class Node {
 
   Map<String, dynamic> _discoveryInfo() => {...me.publicInfo(), 'port': port};
 
+  /// `::ffff:1.2.3.4` (IPv4 seen through a dual-stack socket) -> `1.2.3.4`.
+  static String _plainAddress(String a) => a.startsWith('::ffff:') ? a.substring(7) : a;
+
   void _onNearby(Nearby n) {
     final isNew = !nearby.containsKey(n.id) || nearby[n.id]!.address != n.address;
     nearby[n.id] = n;
@@ -226,12 +237,32 @@ class Node {
     if (p != null && p.fingerprint == n.fingerprint) {
       p.lastSeen = DateTime.now();
       if (p.addresses.isEmpty || p.addresses.first != n.address) {
-        p.addresses = [n.address, ...p.addresses.where((a) => a != n.address)].take(4).toList();
+        p.addresses = {
+          n.address,
+          ...p.addresses.map(_plainAddress),
+        }.take(4).toList();
         p.port = n.port;
         _saveSoon();
       }
     }
     if (isNew) _stateChanged();
+  }
+
+  /// A paired device just talked to us directly over the LAN: it is "on this
+  /// network" even if its discovery packets got lost.
+  void _sawOnLan(Peer peer, String address) {
+    final a = _plainAddress(address);
+    final ip = InternetAddress.tryParse(a);
+    if (ip == null || ip.isLoopback || ip.type != InternetAddressType.IPv4 || a.startsWith('169.254.')) return;
+    _onNearby(Nearby(
+      id: peer.id,
+      name: peer.name,
+      platform: peer.platform,
+      address: a,
+      port: peer.port,
+      fingerprint: peer.fingerprint,
+      seen: DateTime.now(),
+    ));
   }
 
   void _saveSoon() {
@@ -293,7 +324,7 @@ class Node {
       'peers': [for (final p in store.peers.values) p.toPublicJson()],
       'wireless': {
         for (final n in nearby.values)
-          if (store[n.id] != null && now.difference(n.seen) < const Duration(seconds: 20)) n.id: n.address
+          if (store[n.id] != null && now.difference(n.seen) < nearbyTtl) n.id: n.address
       },
       'wired': wired.toList(),
       'nearby': [
@@ -342,6 +373,7 @@ class Node {
         return c.close();
       }
       peer!.lastSeen = DateTime.now();
+      _sawOnLan(peer, c.remoteAddress);
       switch (ch) {
         case Ch.control || Ch.video || Ch.cursor:
           return _serveScreen(c, hello, peer);
@@ -462,7 +494,7 @@ class Node {
       platform: (hello['platform'] as String?) ?? '?',
       fingerprint: clientFp,
       secret: secret,
-      addresses: _isLoopback(addr) ? [] : [addr],
+      addresses: _isLoopback(addr) ? [] : [_plainAddress(addr)],
     );
     await store.put(peer);
     c.writeLine('PAIRED ${jsonEncode({'secret': secret})}');
@@ -602,6 +634,7 @@ class Node {
       throw _Refused(reply);
     }
     peer.lastSeen = DateTime.now();
+    if (route == NetRoute.wireless) _sawOnLan(peer, host);
     return UpstreamConn(c, reply, route);
   }
 

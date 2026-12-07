@@ -28,10 +28,21 @@ import android.view.Surface
 class NodeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
+    // Keeps Wi-Fi awake while the screen is off, so paired devices can still
+    // reach this phone (many phones otherwise drop off the network when idle).
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+
     override fun onCreate() {
         super.onCreate()
         instance = this
         Shared.channels(this)
+        try {
+            val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+            @Suppress("DEPRECATION")
+            wifiLock = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ecosystem:reachable")
+                .apply { setReferenceCounted(false); acquire() }
+        } catch (_: Exception) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -110,6 +121,8 @@ class NodeService : Service() {
     }
 
     override fun onDestroy() {
+        try { wifiLock?.release() } catch (_: Exception) {}
+        wifiLock = null
         instance = null
         super.onDestroy()
     }

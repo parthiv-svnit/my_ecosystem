@@ -40,14 +40,22 @@ const _answer = 'ECO3!';
 
 /// Answers discovery requests on UDP [Eco.discoveryPort] and scans for others.
 ///
-/// Request:  `ECO3?{"id": <asker>}` (broadcast)
+/// Request:  `ECO3?{"id","name","platform","port","fp","v"}` (broadcast + unicast to known peers)
 /// Answer:   `ECO3!{"id","name","platform","port","fp","v"}` (unicast back)
+///
+/// The request carries the asker's full info, so hearing it is enough to list
+/// the asker: phones often drop *incoming* broadcasts while their screen is
+/// off, but their own requests still reach the PC.
 class Discovery {
-  Discovery({required this.info, required this.onFound});
+  Discovery({required this.info, required this.onFound, this.knownAddresses});
 
   /// This device's public info (id, name, platform, fp, port).
   final Map<String, dynamic> Function() info;
   final void Function(Nearby) onFound;
+
+  /// Last known addresses of paired devices: asked directly as well (works on
+  /// networks that block broadcasts or aren't /24).
+  final Iterable<String> Function()? knownAddresses;
 
   RawDatagramSocket? _responder;
   RawDatagramSocket? _scanner;
@@ -79,8 +87,42 @@ class Discovery {
     try {
       await announce();
     } catch (_) {}
-    _timer = Timer.periodic(scanEvery, (_) => scan().catchError((_) {}));
+    _timer = Timer.periodic(scanEvery, (_) async {
+      if (_responder == null || _scanner == null) await _rebind(); // e.g. started before any network
+      await scan().catchError((_) {});
+    });
     scan().catchError((_) {});
+  }
+
+  Future<void> _rebind() async {
+    try {
+      _responder ??= (await RawDatagramSocket.bind(InternetAddress.anyIPv4, Eco.discoveryPort, reuseAddress: true))
+        ..broadcastEnabled = true
+        ..listen((ev) {
+          final dg = ev == RawSocketEvent.read ? _responder?.receive() : null;
+          if (dg != null) _handle(dg, _responder!);
+        }, onError: (_) {});
+    } catch (_) {}
+    try {
+      _scanner ??= (await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0))
+        ..broadcastEnabled = true
+        ..listen((ev) {
+          final dg = ev == RawSocketEvent.read ? _scanner?.receive() : null;
+          if (dg != null) _handle(dg, _scanner!);
+        }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  void _found(Map j, InternetAddress from) {
+    onFound(Nearby(
+      id: j['id'] as String,
+      name: j['name'] as String? ?? 'Device',
+      platform: j['platform'] as String? ?? 'unknown',
+      address: from.address,
+      port: (j['port'] as num?)?.toInt() ?? Eco.tcpPort,
+      fingerprint: j['fp'] as String? ?? '',
+      seen: DateTime.now(),
+    ));
   }
 
   void _handle(Datagram dg, RawDatagramSocket via) {
@@ -90,6 +132,7 @@ class Discovery {
       try {
         final req = jsonDecode(text.substring(_ask.length)) as Map;
         if (req['id'] == me['id']) return;
+        if (req['id'] is String && req['fp'] is String) _found(req, dg.address);
       } catch (_) {}
       final reply = utf8.encode(_answer + jsonEncode({...me, 'v': Eco.protocol}));
       try {
@@ -99,15 +142,7 @@ class Discovery {
       try {
         final j = jsonDecode(text.substring(_answer.length)) as Map<String, dynamic>;
         if (j['id'] == me['id'] || j['id'] == null) return;
-        onFound(Nearby(
-          id: j['id'] as String,
-          name: j['name'] as String? ?? 'Device',
-          platform: j['platform'] as String? ?? 'unknown',
-          address: dg.address.address,
-          port: (j['port'] as num?)?.toInt() ?? Eco.tcpPort,
-          fingerprint: j['fp'] as String? ?? '',
-          seen: DateTime.now(),
-        ));
+        _found(j, dg.address);
       } catch (_) {}
     }
   }
@@ -130,8 +165,13 @@ class Discovery {
   Future<void> scan() async {
     final s = _scanner;
     if (s == null) return;
-    final msg = utf8.encode(_ask + jsonEncode({'id': info()['id']}));
-    for (final t in await _broadcastTargets()) {
+    final msg = utf8.encode(_ask + jsonEncode({...info(), 'v': Eco.protocol}));
+    final targets = [
+      ...await _broadcastTargets(),
+      for (final a in knownAddresses?.call() ?? const <String>[])
+        if (InternetAddress.tryParse(a)?.type == InternetAddressType.IPv4) InternetAddress(a),
+    ];
+    for (final t in targets) {
       try {
         s.send(msg, t, Eco.discoveryPort);
       } catch (_) {}
