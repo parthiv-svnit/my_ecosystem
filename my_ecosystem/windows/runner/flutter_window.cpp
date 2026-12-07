@@ -1,13 +1,19 @@
+// Winsock must come before windows.h (video_texture.h takes care of it).
+#include "video_texture.h"
+
 #include "flutter_window.h"
+
+#include <flutter/plugin_registrar_windows.h>
 
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "utils.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() = default;
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -25,11 +31,21 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "ecosystem/windows",
+      &flutter::StandardMethodCodec::GetInstance());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
-  });
+  auto* registrar = flutter::PluginRegistrarManager::GetInstance()
+                        ->GetRegistrar<flutter::PluginRegistrarWindows>(
+                            flutter_controller_->engine()->GetRegistrarForPlugin("EcosystemVideo"));
+  video_ = std::make_unique<VideoPlugin>(registrar->messenger(), registrar->texture_registrar(),
+                                         flutter_controller_->view()->GetGraphicsAdapter(), GetHandle());
+  cursor_ = std::make_unique<CursorPlugin>(registrar->messenger(),
+                                           flutter_controller_->view()->GetNativeWindow());
+
+  // The Dart side (window_manager) shows the window when it is ready, or keeps
+  // it hidden in the tray when started with --minimized.
 
   // Flutter can complete the first frame before the "show window" callback is
   // registered. The following call ensures a frame is pending to ensure the
@@ -40,6 +56,9 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  cursor_ = nullptr;
+  video_ = nullptr;
+  channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -51,6 +70,11 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == VideoPlugin::kEventMessage) {
+    if (video_) video_->DispatchEvents();
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -65,6 +89,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
+    case WM_COPYDATA: {
+      auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lparam);
+      if (cds && cds->dwData == 0xEC05 && cds->lpData && channel_) {
+        std::string files = Utf8FromUtf16(static_cast<const wchar_t*>(cds->lpData));
+        channel_->InvokeMethod("openFiles", std::make_unique<flutter::EncodableValue>(files));
+        return TRUE;
+      }
+      break;
+    }
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
