@@ -58,6 +58,16 @@ interface CaptureSource {
  * down to what the link actually delivers; it climbs back while the link keeps
  * up. Latency stays close to the network round trip on any link, and the
  * picture is as sharp as the link allows.
+ *
+ * What's in flight may not be older than the base round trip plus a small
+ * budget, never older than MAX_DELAY whatever the link, and may not hold more
+ * bytes than the link delivered in that time (one big frame must not add
+ * seconds of queue on a slow mobile upload).
+ *
+ * The base round trip has to be the link's, not one inflated by our own
+ * backlog (a backlog would otherwise "become" the base and be kept for good),
+ * so every few seconds the stream drains: it waits until everything sent is
+ * acknowledged, and the next frame measures the real round trip.
  */
 class VideoStream(
     private val sock: Socket,
@@ -72,7 +82,12 @@ class VideoStream(
         const val PKT_H264 = 4
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val RING = 512
-        private const val MIN_BITRATE = 1_500_000
+        private const val MIN_BITRATE = 300_000
+        private const val PROBE_EVERY = 4_000_000_000L // ns between drains
+        private const val PROBE_MAX = 20_000_000_000L // ns a drain may take: until a backlog is really gone
+        private const val MAX_DELAY = 1_000_000_000L // ns a frame may be in flight, whatever the link
+        private const val RTT_BUCKET = 10_000_000_000L // base round trip = minimum over the last 3 of these
+        private const val BW_BUCKET = 2_000_000_000L // link rate = maximum delivery rate over the last 5
         private const val SEC = 1_000_000_000L
         private const val MS = 1_000_000L
 
@@ -95,7 +110,8 @@ class VideoStream(
     @Volatile private var maxSide = hello.optInt("max_height", 0) // 0 = native resolution
     @Volatile private var fps = hello.optInt("fps", 60).coerceIn(10, 120)
     @Volatile private var target = mbps(hello.optDouble("bitrate_mbps", 12.0))
-    @Volatile private var bitrate = target
+    // remote viewers ask to start low and climb (a big first burst would sit in a slow link)
+    @Volatile private var bitrate = hello.optDouble("start_mbps", 0.0).let { if (it > 0) min(target, mbps(it)) else target }
     private val acks = hello.optBoolean("ack", false)
     private val startLevel = hello.optInt("enc_level", 0).coerceIn(0, 2) // diagnostics
     private val outLock = Object()
@@ -107,10 +123,16 @@ class VideoStream(
     private val sendSizes = IntArray(RING)
     private var sent = 0L
     private var acked = 0L
-    private var rttMinCur = Long.MAX_VALUE
-    private var rttMinPrev = Long.MAX_VALUE
+    private val rttMin = longArrayOf(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE)
     private var rttBucketStart = 0L
+    private var inflightBytes = 0L
+    private var ackedBytes = 0L
+    private val ackLog = ArrayDeque<LongArray>() // [time, ackedBytes]
+    private val bwMax = DoubleArray(5) // bytes/s per BW_BUCKET
+    private var bwBucketStart = 0L
     private var lastRtt = 0L
+    private var probeAt = System.nanoTime() + 1_000_000_000L // first drain soon: start-up skews samples
+    private var probingSince = 0L
     @Volatile private var suspended = false
     private var suspendStart = 0L
     private var suspendedNs = 0L
@@ -319,6 +341,7 @@ class VideoStream(
             val i = (sent % RING).toInt()
             sendTimes[i] = now
             sendSizes[i] = size
+            inflightBytes += size
             windowFrames++
         }
         evaluate(now)
@@ -328,30 +351,52 @@ class VideoStream(
         val now = System.nanoTime()
         synchronized(fc) {
             if (n <= acked || n > sent) return
+            var got = 0L
             var s = acked + 1
             while (s <= n) {
-                if (sent - s < RING) windowBytes += sendSizes[(s % RING).toInt()]
+                if (sent - s < RING) got += sendSizes[(s % RING).toInt()]
                 s++
             }
+            windowBytes += got
+            inflightBytes = max(0L, inflightBytes - got)
+            ackedBytes += got
             if (sent - n < RING) {
                 val rtt = now - sendTimes[(n % RING).toInt()]
                 lastRtt = rtt
-                if (now - rttBucketStart > 10 * SEC) {
-                    rttMinPrev = rttMinCur
-                    rttMinCur = Long.MAX_VALUE
+                if (now - rttBucketStart > RTT_BUCKET) {
+                    rttMin[2] = rttMin[1]; rttMin[1] = rttMin[0]; rttMin[0] = Long.MAX_VALUE
                     rttBucketStart = now
                 }
-                rttMinCur = min(rttMinCur, rtt)
+                rttMin[0] = min(rttMin[0], rtt)
             }
             acked = n
+            sampleLink(now)
         }
         evaluate(now)
     }
 
+    /** Delivery rate over about one round trip; its recent maximum is what the link carries. */
+    private fun sampleLink(now: Long) {
+        ackLog.addLast(longArrayOf(now, ackedBytes))
+        val span = max(50 * MS, baseRtt())
+        while (ackLog.size > 2 && now - ackLog.elementAt(1)[0] >= span) ackLog.removeFirst()
+        val first = ackLog.first()
+        if (now - first[0] >= span / 2 && ackedBytes > first[1]) {
+            if (now - bwBucketStart > BW_BUCKET) {
+                for (k in bwMax.size - 1 downTo 1) bwMax[k] = bwMax[k - 1]
+                bwMax[0] = 0.0
+                bwBucketStart = now
+            }
+            bwMax[0] = max(bwMax[0], (ackedBytes - first[1]).toDouble() * SEC / (now - first[0]))
+        }
+    }
+
     private fun baseRtt(): Long {
-        val m = min(rttMinCur, rttMinPrev)
+        val m = rttMin.min()
         return if (m == Long.MAX_VALUE) 40 * MS else m
     }
+
+    private fun budget(): Long = min(MAX_DELAY, baseRtt() + max(30 * MS, 2 * (SEC / max(1, fps))))
 
     private fun setSuspended(s: Boolean, now: Long) {
         if (s == suspended) return
@@ -366,14 +411,31 @@ class VideoStream(
         if (!acks) return
         synchronized(fc) {
             val inflight = sent - acked
-            val frame = SEC / max(1, fps)
-            val budget = baseRtt() + max(30 * MS, 2 * frame)
+            val budget = budget()
             val age = if (inflight > 0) now - sendTimes[((acked + 1) % RING).toInt()] else 0L
-            val known = min(rttMinCur, rttMinPrev) != Long.MAX_VALUE
-            val behind = if (known) inflight > 0 && age > budget else inflight >= 8 // no RTT sample yet
+            val known = rttMin.min() != Long.MAX_VALUE
+            // bytes the link delivers within one budget (0 = not measured yet)
+            val linkBytes = bwMax.max() * budget / SEC * 1.25
+            if (probingSince != 0L) {
+                // Draining: nothing new until all of it is acknowledged (bounded).
+                if (inflight > 0 && now - probingSince < PROBE_MAX) {
+                    setSuspended(true, now)
+                    return
+                }
+                probingSince = 0L
+                probeAt = now + PROBE_EVERY
+            }
+            if (inflight == 0L && now >= probeAt) probeAt = now + PROBE_EVERY // drained anyway
+            if (known && inflight > 0 && now >= probeAt) {
+                probingSince = now
+                setSuspended(true, now)
+                return
+            }
+            val tooMuch = linkBytes > 0 && inflight > 0 && inflightBytes > linkBytes
+            val behind = if (known) inflight > 0 && (age > budget || tooMuch) else inflight >= 3 // no RTT sample yet
             if (!suspended && (inflight >= RING / 2 || behind)) {
                 setSuspended(true, now)
-            } else if (suspended && (inflight == 0L || age < budget / 2)) {
+            } else if (suspended && (inflight == 0L || (age < budget / 2 && !tooMuch))) {
                 setSuspended(false, now)
             }
         }

@@ -40,6 +40,17 @@ _H264_CANDIDATES = [
     ("h264_mf", "nv12", "nv12", {"scenario": "display_remoting", "hw_encoding": "1"}),
 ]
 
+# Largest frame the rate control may produce, in seconds of bitrate. Encoders
+# default to ~1-2 s, so a keyframe could take a second or two to cross a slow
+# (mobile) link; 0.15 s keeps every frame quick to deliver - the picture
+# sharpens over the next frames instead.
+VBV_SECONDS = 0.15
+
+
+def _vbv(bitrate: float) -> int:
+    return max(16_000, int(bitrate * VBV_SECONDS))
+
+
 _working: tuple | None = None
 _probed = False
 _probe_lock = threading.Lock()
@@ -54,7 +65,7 @@ def _open_codec(name, pix_fmt, opts, w, h, fps, bitrate):
     ctx.bit_rate = int(bitrate)
     ctx.gop_size = int(fps) * 10
     ctx.max_b_frames = 0
-    ctx.options = {**opts, "g": str(int(fps) * 10)}
+    ctx.options = {**opts, "g": str(int(fps) * 10), "bufsize": str(_vbv(bitrate))}
     ctx.open()
     return ctx
 
@@ -112,10 +123,11 @@ class H264Encoder:
         self.bitrate = bitrate
         if self.name == "h264_nvenc":
             self._ctx.bit_rate = bitrate
-            try:
-                self._ctx.max_bit_rate = bitrate
-            except (AttributeError, ValueError):
-                pass
+            for attr, val in (("max_bit_rate", bitrate), ("rc_buffer_size", _vbv(bitrate))):
+                try:
+                    setattr(self._ctx, attr, val)
+                except (AttributeError, ValueError):
+                    pass
             return
         try:
             self._ctx.close()

@@ -193,7 +193,12 @@ class _RemoteScreenState extends State<RemoteScreen>
   Future<void> _startVideo(String codec) async {
     _gotVideo = false;
     _videoNote = null;
-    final opts = {...s.videoOptions(), if (!pcHost) 'max_height': s.phoneMaxSide};
+    final opts = {
+      ...s.videoOptions(),
+      if (!pcHost) 'max_height': s.phoneMaxSide,
+      // over the internet, start modestly and let the host climb to what the link carries
+      if (_route == 'remote') 'start_mbps': 3,
+    };
     if (codec == 'h264' && Platform.isAndroid) {
       final dec = H264Decoder();
       _h264 = dec;

@@ -14,9 +14,12 @@ cursor   framed packets host -> client
 """
 
 import base64
+import collections
 import hmac
 import json
 import logging
+import logging.handlers
+import os
 import socket
 import struct
 import threading
@@ -440,6 +443,29 @@ class _SharedCapture:
 SHARED_CAPTURE = _SharedCapture()
 
 
+_stats_log: logging.Logger | None = None
+
+
+def stats_log() -> logging.Logger:
+    """Per-second stream stats in the app's data folder (engine.log, ~1 MB): how
+    a remote session really behaved, for diagnosing lag after the fact."""
+    global _stats_log
+    if _stats_log is None:
+        lg = logging.getLogger("eco.stream")
+        lg.setLevel(logging.INFO)
+        try:
+            folder = os.path.join(os.environ.get("APPDATA", "."), "Ecosystem", "Ecosystem")
+            os.makedirs(folder, exist_ok=True)
+            h = logging.handlers.RotatingFileHandler(os.path.join(folder, "engine.log"), maxBytes=1 << 20,
+                                                     backupCount=1, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d %(message)s", "%Y-%m-%d %H:%M:%S"))
+            lg.addHandler(h)
+        except OSError:
+            pass
+        _stats_log = lg
+    return _stats_log
+
+
 class VideoSession:
     """One viewer's stream.
 
@@ -448,10 +474,28 @@ class VideoSession:
     trip plus a small budget. Otherwise the newest capture waits in the
     mailbox, so nothing queues up in socket buffers and the picture never lags
     behind; the bitrate follows what the link actually delivers.
+
+    Three limits keep anything from queueing up on a slow link (a phone's
+    mobile upload, say): what's in flight may not be older than the base round
+    trip plus a small budget, never older than MAX_DELAY whatever the link, and
+    may not hold more bytes than the link delivered in that time (one big frame
+    must not add seconds of queue).
+
+    The base round trip must be the link's, not one inflated by our own
+    backlog: a backlog would otherwise "become" the base and be kept for good
+    (a stream stuck many seconds behind). So every few seconds the stream
+    drains - waits until everything sent is acknowledged - and the next frame
+    measures the real round trip.
     """
 
     MAX_FPS = 240
-    MIN_BITRATE = 1.5e6
+    MIN_BITRATE = 0.3e6
+    MAX_DELAY = 1.0        # s a frame may be in flight, whatever the link
+    PROBE_EVERY = 4.0      # s between drains
+    PROBE_MAX_WAIT = 20.0  # s a drain may take: it runs until a backlog is really gone
+    STALL_RESET = 12.0     # s without any acknowledgement before giving up on what's in flight
+    RTT_BUCKET = 10.0      # base round trip = minimum over the last 3 such buckets
+    BW_BUCKET = 2.0        # link rate = maximum delivery rate over the last 5 such buckets
 
     def __init__(self, sock: socket.socket, req: dict):
         self.sock = sock
@@ -468,16 +512,30 @@ class VideoSession:
         self._apply(req)
         self.enc_fps = self.fps
         self.acks = bool(req.get("ack"))
+        self.name = "video[%s]" % req.get("peer", "local")
+        self.req = {k: req.get(k) for k in ("codec", "fps", "bitrate_mbps", "start_mbps", "max_height", "ack")}
         # flow control state
         self.fc = threading.Condition()
         self.sent = 0
         self.acked = 0
         self.send_times: dict[int, float] = {}
         self.send_sizes: dict[int, int] = {}
-        self.rtt_min = [float("inf"), float("inf")]  # current / previous 10 s bucket
-        self.rtt_bucket = time.perf_counter()
+        now = time.perf_counter()
+        self.rtt_min = [float("inf")] * 3  # current + two previous RTT_BUCKETs
+        self.rtt_bucket = now
         self.last_rtt = 0.0
-        self.rate = self.bitrate          # bitrate in use (<= self.bitrate, the target)
+        self.inflight_bytes = 0
+        self.acked_bytes = 0
+        self.ack_log: collections.deque = collections.deque()  # (time, acked_bytes)
+        self.bw_max = [0.0] * 5  # bytes/s per BW_BUCKET
+        self.bw_bucket = now
+        self.stall_resets = 0
+        self.probe_at = time.perf_counter() + 1.0  # first drain soon: the start-up burst skews samples
+        self.probing_since = 0.0
+        self.last_ack_at = time.perf_counter()
+        # bitrate in use (<= self.bitrate, the target); remote viewers ask to start low and climb
+        start = float(req.get("start_mbps", 0) or 0) * 1e6
+        self.rate = min(self.bitrate, max(self.MIN_BITRATE, start)) if start > 0 else self.bitrate
         self.win_start = time.perf_counter()
         self.win_bytes = 0
         self.win_frames = 0
@@ -498,6 +556,7 @@ class VideoSession:
         send_line(self.sock, "OK " + json.dumps({**HostServer.info(), "ch": "video", "codec": self.codec,
                                                  "width": w, "height": h, "fps": self.fps}))
         tune(self.sock, sndbuf=512 * 1024)
+        stats_log().info("%s start %dx%d %s", self.name, w, h, json.dumps(self.req))
         threading.Thread(target=self._control_reader, daemon=True).start()
         threading.Thread(target=self._capture_loop, daemon=True).start()
         try:
@@ -506,6 +565,7 @@ class VideoSession:
             self.running.clear()
             with self.fc:
                 self.fc.notify_all()
+            stats_log().info("%s end", self.name)
 
     def _control_reader(self):
         """Client -> host requests on the video socket."""
@@ -542,36 +602,75 @@ class VideoSession:
         with self.fc:
             if n <= self.acked or n > self.sent:
                 return
+            self.last_ack_at = now
+            got = 0
             for k in range(self.acked + 1, n + 1):
-                self.win_bytes += self.send_sizes.pop(k, 0)
+                got += self.send_sizes.pop(k, 0)
                 t = self.send_times.pop(k, None)
                 if k == n and t is not None:
                     rtt = now - t
                     self.last_rtt = rtt
-                    if now - self.rtt_bucket > 10:
-                        self.rtt_min = [float("inf"), self.rtt_min[0]]
+                    if now - self.rtt_bucket > self.RTT_BUCKET:
+                        self.rtt_min = [float("inf")] + self.rtt_min[:-1]
                         self.rtt_bucket = now
                     self.rtt_min[0] = min(self.rtt_min[0], rtt)
             self.acked = n
+            self.win_bytes += got
+            self.inflight_bytes = max(0, self.inflight_bytes - got)
+            self.acked_bytes += got
+            self._sample_link(now)
             self.fc.notify_all()
+
+    def _sample_link(self, now: float):
+        """Delivery rate over about one round trip; its recent maximum is what the link carries."""
+        log = self.ack_log
+        log.append((now, self.acked_bytes))
+        span = max(0.05, self._base_rtt())
+        while len(log) > 2 and now - log[1][0] >= span:
+            log.popleft()
+        t0, b0 = log[0]
+        if now - t0 >= span / 2 and self.acked_bytes > b0:
+            if now - self.bw_bucket > self.BW_BUCKET:
+                self.bw_max = [0.0] + self.bw_max[:-1]
+                self.bw_bucket = now
+            self.bw_max[0] = max(self.bw_max[0], (self.acked_bytes - b0) / (now - t0))
 
     def _base_rtt(self) -> float:
         m = min(self.rtt_min)
         return 0.04 if m == float("inf") else m
 
     def _budget(self) -> float:
-        return self._base_rtt() + max(0.03, 2.0 / max(1, self.enc_fps))
+        return min(self.MAX_DELAY, self._base_rtt() + max(0.03, 2.0 / max(1, self.enc_fps)))
+
+    def _link_bytes(self) -> float:
+        """Bytes the link delivers within one budget (0 = not measured yet)."""
+        return max(self.bw_max) * self._budget() * 1.25
 
     def _congested(self, now: float) -> bool:
         inflight = self.sent - self.acked
+        sampled = min(self.rtt_min) != float("inf")
+        if self.probing_since:
+            # Draining: nothing new until all of it is acknowledged (bounded).
+            if inflight > 0 and now - self.probing_since < self.PROBE_MAX_WAIT:
+                return True
+            self.probing_since = 0.0
+            self.probe_at = now + self.PROBE_EVERY
         if inflight <= 0:
+            if now >= self.probe_at:
+                self.probe_at = now + self.PROBE_EVERY  # already drained: this frame measures the link
             return False
+        if sampled and now >= self.probe_at:
+            self.probing_since = now
+            return True
         if inflight >= 120:
             return True
-        if min(self.rtt_min) == float("inf"):
-            return inflight >= 8  # no round-trip sample yet: just cap what's in flight
+        if not sampled:
+            return inflight >= 3  # no round-trip sample yet: just cap what's in flight
         oldest = self.send_times.get(self.acked + 1)
-        return oldest is not None and now - oldest > self._budget()
+        if oldest is not None and now - oldest > self._budget():
+            return True
+        cap = self._link_bytes()
+        return cap > 0 and self.inflight_bytes > cap
 
     def _wait_for_link(self) -> float:
         """Blocks while the link is behind; returns the time spent waiting."""
@@ -579,15 +678,22 @@ class VideoSession:
             return 0.0
         t0 = time.perf_counter()
         with self.fc:
-            start_acked = self.acked
             while self.running.is_set() and self._congested(time.perf_counter()):
                 self.fc.wait(0.005)
-                if time.perf_counter() - t0 > 2.0 and self.acked == start_acked:
-                    # No acknowledgement for 2 s: don't freeze on a viewer that stopped
-                    # acking; forget what's in flight and continue with a keyframe.
+                now = time.perf_counter()
+                # waiting since the last acknowledgement, or since the oldest frame went out
+                since = max(self.last_ack_at, self.send_times.get(self.acked + 1, now))
+                if now - since > self.STALL_RESET and self.sent > self.acked:
+                    # Nothing acknowledged for a long time: the viewer stopped acking (or
+                    # the link died). Forget what's in flight and go on with a keyframe.
+                    # Sooner would only pile more onto a link that's stuck.
                     self.acked = self.sent
                     self.send_times.clear()
                     self.send_sizes.clear()
+                    self.inflight_bytes = 0
+                    self.probing_since = 0.0
+                    self.last_ack_at = now
+                    self.stall_resets += 1
                     self.keyframe.set()
                     break
         return time.perf_counter() - t0
@@ -597,6 +703,7 @@ class VideoSession:
             self.sent += 1
             self.send_times[self.sent] = time.perf_counter()
             self.send_sizes[self.sent] = size
+            self.inflight_bytes += size
             self.win_frames += 1
 
     def _adapt(self, enc) -> None:
@@ -628,6 +735,12 @@ class VideoSession:
                  "base_ms": round(self._base_rtt() * 1000), "bitrate_kbps": round(self.rate / 1000),
                  "fps": frames, "skipped": round(frac * 100)}
         send_packet(self.sock, PacketType.CONFIG, json.dumps({"stats": stats}).encode())
+        if self.acks:
+            stats_log().info("%s rtt=%dms base=%dms budget=%dms inflight=%d frames/%dKB link=%dkbps "
+                             "rate=%dkbps fps=%d skipped=%d%% resets=%d", self.name, stats["rtt_ms"],
+                             stats["base_ms"], round(self._budget() * 1000), self.sent - self.acked,
+                             self.inflight_bytes // 1024, round(max(self.bw_max) * 8 / 1000),
+                             stats["bitrate_kbps"], frames, stats["skipped"], self.stall_resets)
 
     # ------------------------------------------------------------ capture --
 
