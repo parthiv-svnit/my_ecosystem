@@ -232,6 +232,7 @@ ecosystem_ai/
 - **A device shows "Not on this network":** both devices need the same network with client isolation off (campus and guest Wi-Fi often isolate clients), and Windows Firewall must allow Ecosystem. Otherwise use a phone hotspot, Wired, or Remote.
 - **Wired shows nothing:** turn on USB debugging and accept "Allow USB debugging?" on the phone. `adb devices` should list it.
 - **Remote can't connect peer-to-peer:** add a TURN server in *Settings → Remote* on both devices.
+- **Remote feels slow:** on the phone open *More → Show stats*. *input* and *video* are the app's round trips; the last line is the network path and its own round trip (the PC also writes it to `%APPDATA%\Ecosystem\Ecosystem\remote.log`). If the network round trip is already high, or the path is relayed, the network is the limit. If the PC gets its internet from the same phone's hotspot, use **Local → Wireless** instead: Remote would loop through the mobile network and back.
 - **The phone asks "Start now":** plug it into the PC once with Ecosystem running ([Direct access](#direct-access-control-a-phone-you-cant-reach)).
 - **Touches don't work on a Xiaomi phone:** enable *USB debugging (Security settings)* in Developer options.
 - **The PC picture stays black on a phone:** open *More* and turn on *Compatibility mode (JPEG)*.

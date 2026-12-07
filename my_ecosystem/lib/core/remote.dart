@@ -111,6 +111,9 @@ class RemoteService {
 
   bool isConnected(String peerId) => _tunnels[peerId]?.ready == true;
 
+  /// The network path of a live connection, e.g. "direct (host) …, 12 ms".
+  String? pathOf(String peerId) => _tunnels[peerId]?.path;
+
   // ------------------------------------------------------------- broker --
 
   Future<void> start(Map<String, String> secrets) async {
@@ -346,6 +349,7 @@ class RemoteService {
           onTimeout: () => throw Exception('Could not connect peer-to-peer (strict NAT/firewall). Add a TURN server in Settings → Remote.'));
       await t.listenLocally();
       remoteLog('connected to $peerId');
+      t.watchPath(onChange);
       await registerTunnel(peerId, t.localPort);
       t.onClosed = () {
         if (_tunnels[peerId] == t) _tunnels.remove(peerId);
@@ -393,6 +397,7 @@ class RemoteService {
       remoteLog('answer -> ${p.peerId} (${_candTypes(sdp)})');
       _publish(p, {'t': 'answer', 'sid': m['sid'], 'sdp': sdp});
       onChange();
+      unawaited(t.connected.future.then((_) => t.watchPath(onChange), onError: (_) {}));
     } catch (e) {
       remoteLog('answer failed: $e');
       _publish(p, {'t': 'answer', 'sid': m['sid'], 'error': 'Remote setup failed: $e'});
@@ -411,6 +416,17 @@ String _candTypes(String sdp) {
   return c.entries.map((e) => '${e.key} x${e.value}').join(' ');
 }
 
+/// Private / link-local addresses (a shared local network), as opposed to public ones.
+bool _isPrivate(String a) {
+  final ip = InternetAddress.tryParse(a);
+  if (ip == null) return false;
+  final b = ip.rawAddress;
+  if (ip.type == InternetAddressType.IPv4) {
+    return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254);
+  }
+  return (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80); // fc00::/7, fe80::/10
+}
+
 /// One WebRTC peer connection carrying TCP-over-data-channel streams.
 class _Tunnel {
   _Tunnel(this.peerId, {required this.controller, required this.nodePort});
@@ -427,6 +443,68 @@ class _Tunnel {
   final _gathered = Completer<void>();
   int _n = 0;
   bool _closed = false;
+  String? path; // which network path ICE picked (see [watchPath])
+  Timer? _pathTimer;
+
+  /// Looks up (and logs, on change) the path ICE picked and its round trip,
+  /// now and every 15 s: whether a slow session is the network or the app.
+  void watchPath(void Function() changed) {
+    Future<void> look() async {
+      final p = await _selectedPath();
+      if (p == null || _closed) return;
+      String pairOf(String x) => x.split(', network round trip').first;
+      int? rttOf(String x) => int.tryParse(RegExp(r'round trip (\d+) ms').firstMatch(x)?.group(1) ?? '');
+      final was = path == null ? null : rttOf(path!), now = rttOf(p);
+      // Log a new path, and round trips that changed a lot (a link filling up shows here).
+      if (path == null || pairOf(path!) != pairOf(p) ||
+          (was != null && now != null && (now > was * 2 + 50 || now * 2 + 50 < was))) {
+        remoteLog('path $peerId: $p');
+      }
+      path = p;
+      changed();
+    }
+
+    unawaited(Future<void>.delayed(const Duration(seconds: 2), look));
+    _pathTimer?.cancel();
+    _pathTimer = Timer.periodic(const Duration(seconds: 15), (_) => look());
+  }
+
+  Future<String?> _selectedPath() async {
+    final pc = _pc;
+    if (pc == null) return null;
+    try {
+      final stats = await pc.getStats();
+      final byId = {for (final r in stats) r.id: r.values};
+      bool yes(Object? v) => v == true || v == 'true';
+      Map? pair;
+      for (final r in stats) {
+        if (r.type == 'transport' && r.values['selectedCandidatePairId'] != null) {
+          pair = byId[r.values['selectedCandidatePairId']];
+        }
+      }
+      pair ??= stats
+          .where((r) => r.type == 'candidate-pair' && yes(r.values['nominated']) && r.values['state'] == 'succeeded')
+          .map((r) => r.values)
+          .firstOrNull;
+      if (pair == null) return null;
+      final local = byId[pair['localCandidateId']] ?? const {};
+      final remote = byId[pair['remoteCandidateId']] ?? const {};
+      final kinds = {local['candidateType'], remote['candidateType']};
+      final lan = _isPrivate('${local['address'] ?? local['ip'] ?? ''}') &&
+          _isPrivate('${remote['address'] ?? remote['ip'] ?? ''}');
+      final how = kinds.contains('relay')
+          ? 'relayed (TURN)'
+          : lan && kinds.every((k) => k == 'host')
+              ? 'direct, same network'
+              : 'direct over the internet';
+      String side(Map v) => '${v['address'] ?? v['ip'] ?? '?'} (${v['candidateType'] ?? '?'})';
+      final rtt = double.tryParse('${pair['currentRoundTripTime']}');
+      return '$how, ${side(local)} <-> ${side(remote)} ${local['protocol'] ?? ''}'
+          '${rtt == null ? '' : ', network round trip ${(rtt * 1000).round()} ms'}';
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<void> createPc(List<Map<String, dynamic>> ice) async {
     final pc = await createPeerConnection({'iceServers': ice, 'sdpSemantics': 'unified-plan'});
@@ -617,6 +695,7 @@ class _Tunnel {
     if (_closed) return;
     _closed = true;
     ready = false;
+    _pathTimer?.cancel();
     if (!connected.isCompleted) connected.completeError(Exception('closed'));
     connected.future.catchError((_) {});
     onClosed?.call();

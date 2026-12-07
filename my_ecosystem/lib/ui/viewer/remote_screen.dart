@@ -83,6 +83,7 @@ class _RemoteScreenState extends State<RemoteScreen>
   String? _status = 'Connecting…';
   bool _failed = false;
   double _fps = 0, _kbps = 0, _rttMs = 0;
+  int _videoRttMs = -1, _baseMs = -1, _rateKbps = 0, _skipped = 0; // the host's flow-control view
   String _encoder = '', _decoder = '', _route = '';
   int _jpegFrames = 0, _jpegBytes = 0;
   DateTime _jpegStatT = DateTime.now();
@@ -329,8 +330,11 @@ class _RemoteScreenState extends State<RemoteScreen>
     if (enc is String && enc.isNotEmpty) _encoder = enc;
     final stats = info['stats'];
     if (stats is Map) {
-      final rtt = (stats['rtt_ms'] as num?)?.toDouble();
-      if (rtt != null && rtt >= 0) _rttMs = rtt;
+      _videoRttMs = (stats['rtt_ms'] as num?)?.toInt() ?? -1;
+      _baseMs = (stats['base_ms'] as num?)?.toInt() ?? -1;
+      _rateKbps = (stats['bitrate_kbps'] as num?)?.toInt() ?? 0;
+      _skipped = (stats['skipped'] as num?)?.toInt() ?? 0;
+      if (s.showStats && mounted) setState(() {});
       return;
     }
     final st = info['status'];
@@ -828,7 +832,11 @@ class _RemoteScreenState extends State<RemoteScreen>
         decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(6)),
         child: Text(
           '$codec ${_videoSize.width.toInt()}×${_videoSize.height.toInt()} · ${_fps.toStringAsFixed(0)} fps · '
-          '${(_kbps / 1000).toStringAsFixed(1)} Mbps · RTT ${_rttMs.toStringAsFixed(1)} ms · $_route\n'
+          '${(_kbps / 1000).toStringAsFixed(1)} Mbps · $_route\n'
+          'input ${_rttMs.toStringAsFixed(0)} ms · video ${_videoRttMs < 0 ? '–' : '$_videoRttMs ms'}'
+          '${_baseMs < 0 ? '' : ' (base $_baseMs)'} · sending ${(_rateKbps / 1000).toStringAsFixed(1)} Mbps'
+          '${_skipped > 0 ? ' · $_skipped% skipped' : ''}\n'
+          '${_route == 'remote' ? '${app.remote?.pathOf(widget.peer.id) ?? 'finding the network path…'}\n' : ''}'
           '${_encoder.isEmpty ? '' : 'enc $_encoder  '}${_decoder.isEmpty ? '' : 'dec $_decoder'}',
           style: const TextStyle(fontSize: 11, color: Colors.white, fontFeatures: [ui.FontFeature.tabularFigures()]),
         ),
