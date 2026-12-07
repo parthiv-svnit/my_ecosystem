@@ -161,7 +161,8 @@ class Node {
       platform: cfg.platform,
       inbox: () => settings.receiveDir,
       allowBrowse: () => settings.allowBrowse,
-      lanes: () => settings.lanes,
+      // Over the internet parallel connections share one link: more than two would only add buffering.
+      lanes: () => routePolicy == NetRoute.remote ? 2 : settings.lanes,
       emit: emit,
       open: (peer, ch, opts) => openChannel(peer, ch, opts),
     );

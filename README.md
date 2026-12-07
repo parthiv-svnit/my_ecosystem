@@ -136,7 +136,7 @@ If the connection drops, screens **reconnect automatically**.
 - **Files** on a device card opens its storage: the whole phone (internal storage, SD card, Camera, Download…) or the whole PC (every drive, Desktop, Downloads…). Open folders, select and **Download**, **Upload** into the current folder, create, rename and delete.
 - **Sending:** the drop box, the ⇪ button on a device card, dragging onto a card or a screen, Explorer's **Send to → Ecosystem** on Windows, or **Share → Ecosystem** from any Android app.
 - Received files go to `Downloads\Ecosystem` on the PC and `Download/Ecosystem` on the phone (changeable in Settings).
-- **Speed:** raw sockets with large buffers, several **parallel encrypted streams** (default 4, configurable 1–8) pulling 8 MiB pieces of big files from a shared queue, and small files pipelined with no per-file round trips. Transfers show progress, speed and time left, and can be cancelled.
+- **Speed:** raw sockets with large buffers, several **parallel encrypted streams** (default 4, configurable 1–8) pulling 8 MiB pieces of big files from a shared queue, and small files pipelined with no per-file round trips. Over Remote, transfers use two streams paced by the receiver's acknowledgements, so they fill the link without flooding it (a screen session alongside stays responsive). Progress counts what has arrived on the other device; transfers show speed and time left, and can be cancelled.
 
 ## Build from source
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../conn.dart';
@@ -20,6 +21,155 @@ class UpstreamConn {
 
 const _chunk = 1 << 20; // 1 MiB disk reads / writes
 const _piece = 8 << 20; // stripe size for files split across connections
+const _write = 64 << 10; // bytes per socket write while paced by a [SendWindow]
+
+/// A bulk sender's view of the receiver's `ACK <bytes>`: real progress (what
+/// arrived, not what sits in buffers), stall detection, and - over the
+/// internet ([paced]) - how much may be in flight.
+///
+/// Pacing is delay-based (like LEDBAT): the window grows while
+/// acknowledgements come back about as fast as on an idle link, and shrinks as
+/// soon as they slow down, i.e. when data starts to queue up in the network.
+/// A transfer then fills the link without bloating its buffers, so a screen
+/// session on the same link stays responsive. On a local link the socket's
+/// own back-pressure is used instead (full speed).
+class SendWindow {
+  SendWindow({this.paced = false, this.targetUs = 80000});
+
+  /// Limit what's in flight by the delay rule (else only the socket limits it).
+  bool paced;
+
+  /// Queueing delay accepted on top of the link's own round trip.
+  final int targetUs;
+  static const int minWindow = 64 << 10;
+  static const int maxWindow = 32 << 20;
+  static const Duration stall = Duration(seconds: 120);
+
+  int window = minWindow;
+  int sent = 0;
+  int acked = 0;
+  int _baseUs = 1 << 40;
+  int _cutAt = 0;
+  final _clock = Stopwatch()..start();
+  final List<(int, int)> _marks = []; // (byte position, µs sent)
+  final List<int> _recent = []; // last round trips: their minimum filters out one-off spikes
+  Completer<void>? _room;
+  Object? _error;
+
+  int get inFlight => sent - acked;
+
+  void onSent(int n) {
+    sent += n;
+    if (_marks.isEmpty || sent - _marks.last.$1 >= (16 << 10)) _marks.add((sent, _clock.elapsedMicroseconds));
+  }
+
+  /// The receiver has [n] bytes in total.
+  void onAck(int n) {
+    if (n <= acked || n > sent) return;
+    final newly = n - acked;
+    acked = n;
+    final now = _clock.elapsedMicroseconds;
+    int? rtt;
+    var i = 0;
+    while (i < _marks.length && _marks[i].$1 <= n) {
+      rtt = now - _marks[i].$2;
+      i++;
+    }
+    if (i > 0) _marks.removeRange(0, i);
+    if (rtt != null) {
+      if (rtt < _baseUs) _baseUs = rtt;
+      _recent.add(rtt);
+      if (_recent.length > 4) _recent.removeAt(0);
+      // Only a delay that persists means a queue (a receiver busy writing to
+      // disk for a moment doesn't).
+      final queued = _recent.reduce(math.min) - _baseUs;
+      if (queued <= targetUs ~/ 2) {
+        window = (window + newly).clamp(minWindow, maxWindow); // doubles per round trip
+      } else if (queued <= targetUs) {
+        window = (window + newly * (16 << 10) ~/ window).clamp(minWindow, maxWindow);
+      } else if (n > _cutAt) {
+        window = (window * 3 ~/ 4).clamp(minWindow, maxWindow); // once per round trip
+        _cutAt = sent;
+      }
+    }
+    _wake();
+  }
+
+  void fail(Object e) {
+    _error ??= e;
+    _wake();
+  }
+
+  void _wake() {
+    final r = _room;
+    _room = null;
+    r?.complete();
+  }
+
+  /// Waits until [n] more bytes fit in the window.
+  Future<void> room(int n) async {
+    while (true) {
+      if (_error != null) throw _error!;
+      if (!paced || inFlight == 0 || inFlight + n <= window) return;
+      final r = _room ??= Completer<void>();
+      await r.future.timeout(stall, onTimeout: () => throw TimeoutException('The other device stopped receiving'));
+    }
+  }
+
+  /// Waits until everything sent is acknowledged.
+  Future<void> drained() async {
+    while (inFlight > 0) {
+      if (_error != null) throw _error!;
+      final r = _room ??= Completer<void>();
+      await r.future.timeout(stall, onTimeout: () => throw TimeoutException('The other device stopped receiving'));
+    }
+  }
+}
+
+/// Receiver side of [SendWindow]: acknowledges bytes as they arrive. For a
+/// paced sender ([fine]) at most every 2 ms or 256 KiB and never later than
+/// 5 ms after the last bytes; otherwise only for progress (every 2 MiB / 200 ms).
+class AckSender {
+  AckSender(this._write, {this.fine = false});
+  final void Function(String line) _write;
+  bool fine;
+  final _clock = Stopwatch()..start();
+  int got = 0;
+  int _sentAt = 0;
+  int _lastUs = 0;
+  Timer? _timer;
+  bool _closed = false;
+
+  void add(int n) {
+    got += n;
+    final bytes = fine ? 256 << 10 : 2 << 20;
+    final us = fine ? 2000 : 200000;
+    if (got - _sentAt >= bytes || _clock.elapsedMicroseconds - _lastUs >= us) {
+      flush();
+    } else {
+      _timer ??= Timer(Duration(microseconds: fine ? 5000 : us), flush);
+    }
+  }
+
+  void flush() {
+    _timer?.cancel();
+    _timer = null;
+    if (_closed || got == _sentAt) return;
+    _sentAt = got;
+    _lastUs = _clock.elapsedMicroseconds;
+    try {
+      _write('ACK $got');
+    } catch (_) {
+      _closed = true;
+    }
+  }
+
+  void close() {
+    flush();
+    _closed = true;
+    _timer?.cancel();
+  }
+}
 
 String _sep = Platform.pathSeparator;
 
@@ -529,13 +679,22 @@ class FileService {
     }
     final tr = t;
     tr.conns.add(c);
-    c.writeLine('OK ${jsonEncode({'ch': Ch.xfer, 'dir': dir})}');
+    // Senders that pace themselves ask for acknowledgements (older ones don't).
+    final acks = hello['acks'] == true ? AckSender(c.writeLine) : null;
+    c.writeLine('OK ${jsonEncode({'ch': Ch.xfer, 'dir': dir, if (acks != null) 'acks': true})}');
     var files = 0;
     var bytes = 0;
     try {
       while (true) {
         final line = await c.readLine();
-        if (line == 'END') break;
+        if (line == 'END') {
+          acks?.close();
+          break;
+        }
+        if (line.startsWith('PACE ')) {
+          acks?.fine = line.contains('remote'); // the sender paces itself by our acknowledgements
+          continue;
+        }
         if (!line.startsWith('F ')) throw const FormatException('bad record');
         final h = decodeJsonObject(line.substring(2));
         final len = (h['len'] as num).toInt();
@@ -551,9 +710,11 @@ class FileService {
           body: c.readStream(len),
           onBytes: (n) {
             tr.doneBytes += n;
+            acks?.add(n);
             _progress(tr);
           },
         );
+        acks?.flush();
         bytes += len;
         if (saved != null) {
           files++;
@@ -564,6 +725,7 @@ class FileService {
       c.writeLine('DONE ${jsonEncode({'files': files, 'bytes': bytes})}');
       await c.flush();
     } catch (e) {
+      acks?.close();
       tr.conns.remove(c);
       final why = e is FileSystemException ? 'Could not save: ${_err(e)}' : 'Connection lost';
       if (e is FileSystemException) {
@@ -596,11 +758,35 @@ class FileService {
       c.writeLine('ERR browse_disabled');
       return c.close();
     }
-    c.writeLine('OK ${jsonEncode({'ch': Ch.xfer})}');
+    // Requesters that acknowledge what they receive get a paced stream (see SendWindow).
+    final pace = hello['acks'] == true ? SendWindow() : null;
+    c.writeLine('OK ${jsonEncode({'ch': Ch.xfer, if (pace != null) 'acks': true})}');
     final sock = c.socket;
+    // Requests and acknowledgements arrive on the same line stream.
+    final requests = StreamController<String>();
+    unawaited(() async {
+      try {
+        while (true) {
+          final line = await c.readLine();
+          if (pace != null && line.startsWith('ACK ')) {
+            pace.onAck(int.tryParse(line.substring(4)) ?? 0);
+            continue;
+          }
+          if (pace != null && line.startsWith('PACE ')) {
+            pace.paced = line.contains('remote'); // the requester reached us over the internet
+            continue;
+          }
+          requests.add(line);
+          if (line == 'END') break;
+        }
+      } catch (e) {
+        pace?.fail(e);
+        requests.addError(e);
+      }
+      await requests.close();
+    }());
     try {
-      while (true) {
-        final line = await c.readLine();
+      await for (final line in requests.stream) {
         if (line == 'END') {
           sock.add(utf8.encode('END\n'));
           break;
@@ -611,7 +797,13 @@ class FileService {
         final off = (r['off'] as num).toInt();
         final len = (r['len'] as num).toInt();
         sock.add(utf8.encode('F ${jsonEncode({...r, 'len': len})}\n'));
-        if (len > 0) await sock.addStream(fileRange(path, off, len));
+        if (len > 0) {
+          if (pace != null) {
+            await _pacedSend(sock, fileRange(path, off, len), pace);
+          } else {
+            await sock.addStream(fileRange(path, off, len));
+          }
+        }
       }
       await sock.flush();
     } catch (_) {
@@ -619,6 +811,28 @@ class FileService {
       return;
     }
     await c.close();
+  }
+
+  /// Writes [data]: over the internet in small pieces, each once the window
+  /// has room for it; locally as fast as the socket takes it.
+  Future<void> _pacedSend(Socket sock, Stream<Uint8List> data, SendWindow pace, [void Function(int n)? onSent]) async {
+    if (!pace.paced) {
+      await sock.addStream(data.map((d) {
+        pace.onSent(d.length);
+        onSent?.call(d.length);
+        return d;
+      }));
+      return;
+    }
+    await for (final d in data) {
+      for (var off = 0; off < d.length; off += _write) {
+        final end = math.min(off + _write, d.length);
+        await pace.room(end - off);
+        sock.add(Uint8List.sublistView(d, off, end));
+        pace.onSent(end - off);
+        onSent?.call(end - off);
+      }
+    }
   }
 
   // --------------------------------------------------------- requesting --
@@ -658,41 +872,88 @@ class FileService {
     final queue = splitIntoPieces(files, lanes);
     final pieceCount = queue.length;
     var next = 0;
-    final hello = {'op': 'put', 'batch': t.id, 'total': t.totalBytes, 'files': t.totalFiles, if (dest != null) 'dest': dest};
+    final hello = {
+      'op': 'put',
+      'batch': t.id,
+      'total': t.totalBytes,
+      'files': t.totalFiles,
+      if (dest != null) 'dest': dest,
+      'acks': true,
+    };
     final done = <String>{};
 
-    Future<void> lane() async {
-      if (next >= pieceCount) return;
-      final up = await open(peer, Ch.xfer, hello);
+    Future<void> lane(UpstreamConn up) async {
       final c = up.conn;
       t.conns.add(c);
       final sock = c.socket;
+      // A receiver that acknowledges lets us pace the data (no bloated buffers,
+      // no lag for a screen session on the same link) and show real progress.
+      final pace = up.info['acks'] == true ? SendWindow(paced: up.route == NetRoute.remote) : null;
+      if (pace != null && pace.paced) c.writeLine('PACE remote');
+      final reply = Completer<String>();
+      if (pace != null) {
+        unawaited(() async {
+          try {
+            while (true) {
+              final line = await c.readLine();
+              if (line.startsWith('ACK ')) {
+                final before = pace.acked;
+                pace.onAck(int.tryParse(line.substring(4)) ?? 0);
+                t.doneBytes += pace.acked - before;
+                _progress(t);
+                continue;
+              }
+              if (!line.startsWith('DONE')) pace.fail(Exception(line));
+              if (!reply.isCompleted) reply.complete(line);
+              return;
+            }
+          } catch (e) {
+            pace.fail(e);
+            if (!reply.isCompleted) reply.completeError(e);
+          }
+        }());
+      }
       while (!t.cancelled) {
         if (next >= pieceCount) break;
         final p = queue[next++];
         t.current = p.rel;
         sock.add(utf8.encode('F ${jsonEncode(p.header())}\n'));
         if (p.len > 0) {
-          await sock.addStream(fileRange(p.path, p.off, p.len).map((d) {
-            t.doneBytes += d.length;
-            _progress(t);
-            return d;
-          }));
+          if (pace != null) {
+            await _pacedSend(sock, fileRange(p.path, p.off, p.len), pace);
+          } else {
+            await sock.addStream(fileRange(p.path, p.off, p.len).map((d) {
+              t.doneBytes += d.length;
+              _progress(t);
+              return d;
+            }));
+          }
         }
         if (p.off + p.len >= p.total) done.add(p.rel);
         t.doneFiles = done.length;
       }
       sock.add(utf8.encode('END\n'));
-      final reply = await c.readLine(timeout: const Duration(minutes: 5));
-      if (!reply.startsWith('DONE')) throw Exception(reply);
+      final String last;
+      if (pace != null) {
+        await pace.drained(); // fails if the receiver stops making progress
+        last = await reply.future.timeout(const Duration(minutes: 2));
+      } else {
+        last = await c.readLine(timeout: const Duration(minutes: 5));
+      }
+      if (!last.startsWith('DONE')) throw Exception(last);
       t.conns.remove(c);
       await c.close();
     }
 
     try {
+      Future<void> start(bool always) async {
+        if (!always && next >= pieceCount) return;
+        await lane(await open(peer, Ch.xfer, hello));
+      }
+
       // An empty transfer still needs one connection so the other side sees it.
-      final n = pieceCount == 0 ? 1 : (lanes < pieceCount ? lanes : pieceCount);
-      await Future.wait([for (var i = 0; i < n; i++) lane()]);
+      final n = pieceCount == 0 ? 1 : math.min(lanes, pieceCount);
+      await Future.wait([for (var i = 0; i < n; i++) start(i == 0)]);
       if (t.cancelled) {
         _finish(t, 'cancelled');
       } else {
@@ -735,12 +996,15 @@ class FileService {
       final lanes = this.lanes().clamp(1, 8);
       final queue = splitIntoPieces(files, lanes);
       var next = 0;
+      const hello = {'op': 'get', 'acks': true};
 
-      Future<void> lane() async {
-        if (next >= queue.length) return;
-        final up = await open(peer, Ch.xfer, {'op': 'get'});
+      Future<void> lane(UpstreamConn up) async {
         final c = up.conn;
         t.conns.add(c);
+        // Acknowledging what arrives lets the other side pace its sending.
+        final remote = up.route == NetRoute.remote;
+        final acks = up.info['acks'] == true ? AckSender(c.writeLine, fine: remote) : null;
+        if (acks != null && remote) c.writeLine('PACE remote');
         while (!t.cancelled && next < queue.length) {
           // Pipeline up to 8 small requests (or one big piece) per round trip.
           final batch = <Piece>[];
@@ -768,15 +1032,18 @@ class FileService {
               body: c.readStream(p.len),
               onBytes: (n) {
                 t.doneBytes += n;
+                acks?.add(n);
                 _progress(t);
               },
             );
+            acks?.flush();
             if (saved != null) {
               t.doneFiles++;
               t.saved.add(saved);
             }
           }
         }
+        acks?.close();
         c.writeLine('END');
         try {
           await c.readLine(timeout: const Duration(seconds: 10));
@@ -785,8 +1052,12 @@ class FileService {
         await c.close();
       }
 
-      final n = queue.isEmpty ? 0 : (lanes < queue.length ? lanes : queue.length);
-      await Future.wait([for (var i = 0; i < n; i++) lane()]);
+      Future<void> start() async {
+        if (next >= queue.length) return;
+        await lane(await open(peer, Ch.xfer, hello));
+      }
+
+      await Future.wait([for (var i = 0; i < math.min(lanes, queue.length); i++) start()]);
       if (t.cancelled) {
         await _incoming.abort(t.id);
         _finish(t, 'cancelled');
