@@ -150,6 +150,7 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
                     "directDark" to (direct?.optBoolean("panel") ?: false),
                     "autoConsent" to Projection.autoConsent(context),
                     "overlay" to Overlay.canUse(context),
+                    "battery" to context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName),
                 )
             }
             "setAllowControl" -> ShellLink.setAllowControl(context, args == true)

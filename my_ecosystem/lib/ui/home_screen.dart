@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
@@ -48,6 +49,7 @@ class HomeScreen extends StatelessWidget {
               title: 'Remote',
               subtitle: 'Over the internet, from anywhere. Both devices just need internet.',
               hint: _remoteHint(app),
+              hintOk: app.ui.remote.enabled,
               last: app.ui.mode == 'remote',
               onTap: () {
                 app.chooseMode('remote');
@@ -112,6 +114,7 @@ class LocalChoiceScreen extends StatelessWidget {
                   ? 'Phone on this PC’s cable (USB debugging on). Lowest latency, and it sets up direct access: no screen-share prompts, works with the phone’s screen off.'
                   : 'This phone on a PC’s cable (USB debugging on). Lowest latency.',
               hint: wiredHint,
+              hintOk: usb.isNotEmpty,
               last: app.ui.mode == 'local' && app.ui.localKind == 'wired',
               onTap: () {
                 app.chooseMode('local', localKind: 'wired');
@@ -124,6 +127,7 @@ class LocalChoiceScreen extends StatelessWidget {
               title: 'Wireless (Wi-Fi / hotspot)',
               subtitle: 'Devices on the same Wi-Fi or hotspot. 5 GHz is best.',
               hint: wifi.isEmpty ? 'Searching…' : 'Found: ${wifi.join(', ')}',
+              hintOk: wifi.isNotEmpty,
               last: app.ui.mode == 'local' && app.ui.localKind == 'wireless',
               onTap: () {
                 app.chooseMode('local', localKind: 'wireless');
@@ -194,8 +198,10 @@ class _ChoiceCard extends StatelessWidget {
     required this.subtitle,
     required this.onTap,
     this.hint = '',
+    this.hintOk = true,
     this.last = false,
   });
+  final bool hintOk;
   final IconData icon;
   final String title;
   final String subtitle;
@@ -235,7 +241,7 @@ class _ChoiceCard extends StatelessWidget {
                   Text(subtitle, style: const TextStyle(color: Colors.white60, fontSize: 13.5)),
                   if (hint.isNotEmpty) ...[
                     const SizedBox(height: 6),
-                    Text(hint, style: const TextStyle(color: Colors.greenAccent, fontSize: 12.5)),
+                    Text(hint, style: TextStyle(color: hintOk ? Colors.greenAccent : Colors.white38, fontSize: 12.5)),
                   ],
                 ]),
               ),
@@ -369,9 +375,17 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 if (peers.isEmpty)
                   const _EmptyDevices()
                 else
-                  Wrap(spacing: 12, runSpacing: 12, children: [
-                    for (final p in peers) SizedBox(width: wide ? 380 : double.infinity, child: DeviceCard(peer: p)),
-                  ]),
+                  LayoutBuilder(builder: (context, c) {
+                    final cols = math.max(1, (c.maxWidth / 360).floor());
+                    final w = (c.maxWidth - (cols - 1) * 12) / cols;
+                    final sorted = [...peers]..sort((a, b) {
+                        final ra = app.available(a.id) ? 0 : 1, rb = app.available(b.id) ? 0 : 1;
+                        return ra != rb ? ra - rb : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+                      });
+                    return Wrap(spacing: 12, runSpacing: 12, children: [
+                      for (final p in sorted) SizedBox(width: w, child: DeviceCard(peer: p)),
+                    ]);
+                  }),
                 if (app.ui.mode == 'local' && app.nearby.isNotEmpty) ...[
                   const SizedBox(height: 22),
                   Text('Nearby — not paired yet', style: Theme.of(context).textTheme.titleMedium),
@@ -423,15 +437,15 @@ class _DropBoxState extends State<_DropBox> {
       onTap: widget.onPick,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(vertical: 26, horizontal: 18),
+        padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 18),
         decoration: BoxDecoration(
           color: _over ? const Color(0x334F46E5) : const Color(0xFF15161D),
           borderRadius: BorderRadius.circular(18),
           border: Border.all(color: _over ? accent : const Color(0xFF34364A), width: 1.6),
         ),
         child: Column(children: [
-          Icon(_over ? Icons.file_download_done : Icons.upload_file, size: 34, color: accent),
-          const SizedBox(height: 10),
+          Icon(_over ? Icons.file_download_done : Icons.upload_file, size: 30, color: accent),
+          const SizedBox(height: 8),
           Text(
             Platform.isAndroid ? 'Tap to choose files to send' : 'Drop files or folders here — or click to choose',
             style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w500),
@@ -440,7 +454,7 @@ class _DropBoxState extends State<_DropBox> {
           const SizedBox(height: 4),
           Text(
             '${widget.selected ? 'To the ticked devices' : 'To every reachable device'}: $to',
-            style: const TextStyle(color: Colors.white54, fontSize: 12.5),
+            style: TextStyle(color: widget.targets.isEmpty ? Colors.amber : Colors.white54, fontSize: 12.5),
             textAlign: TextAlign.center,
           ),
         ]),
@@ -596,6 +610,7 @@ class _AndroidSetupCard extends StatelessWidget {
     final missing = <String>[
       if (!direct && hs['accessibility'] != true) 'Allow PCs to control it (Accessibility)',
       if (hs['allFiles'] != true) 'Allow browsing all files',
+      if (hs['battery'] == false) 'Let it run in the background (otherwise it can drop offline while the screen is off)',
     ];
     if (missing.isEmpty) return const SizedBox.shrink();
     return Padding(
@@ -735,8 +750,15 @@ class _DeviceCardState extends State<DeviceCard> {
   Widget build(BuildContext context) {
     final (status, color) = _status();
     final selected = app.selected.contains(p.id);
+    final reachable = app.available(p.id);
     final card = Card(
-      color: _drag ? const Color(0xFF26244A) : (selected ? const Color(0xFF22243A) : null),
+      color: _drag
+          ? const Color(0xFF26244A)
+          : selected
+              ? const Color(0xFF22243A)
+              : reachable
+                  ? null
+                  : const Color(0xFF17181E),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
         side: BorderSide(color: selected ? accent : Colors.transparent),
@@ -796,11 +818,17 @@ class _DeviceCardState extends State<DeviceCard> {
               padding: const EdgeInsets.symmetric(horizontal: 8),
               child: Row(children: [
                 Expanded(
-                  child: FilledButton.icon(
-                    onPressed: _busy ? null : _screen,
-                    icon: Icon(p.isPhone ? Icons.phone_android : Icons.cast, size: 18),
-                    label: Text(p.isPhone ? 'Screen' : 'Control'),
-                  ),
+                  child: reachable
+                      ? FilledButton.icon(
+                          onPressed: _busy ? null : _screen,
+                          icon: Icon(p.isPhone ? Icons.phone_android : Icons.cast, size: 18),
+                          label: Text(p.isPhone ? 'Screen' : 'Control'),
+                        )
+                      : OutlinedButton.icon(
+                          onPressed: _busy ? null : _screen,
+                          icon: Icon(p.isPhone ? Icons.phone_android : Icons.cast, size: 18),
+                          label: Text(p.isPhone ? 'Screen' : 'Control'),
+                        ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
