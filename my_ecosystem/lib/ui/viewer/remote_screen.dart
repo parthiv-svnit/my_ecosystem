@@ -1,0 +1,1070 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
+
+import '../../app_state.dart';
+import '../../core/constants.dart';
+import '../../platform/android_bridge.dart';
+import '../files_screen.dart';
+import 'channels.dart';
+import 'cursor.dart';
+import 'keyboard.dart';
+import 'touch_controller.dart';
+
+Rect fitContain(Size viewport, Size video) {
+  if (video.isEmpty || viewport.isEmpty) return Offset.zero & viewport;
+  final s = math.min(viewport.width / video.width, viewport.height / video.height);
+  final w = video.width * s, h = video.height * s;
+  return Rect.fromLTWH((viewport.width - w) / 2, (viewport.height - h) / 2, w, h);
+}
+
+/// See and control another device (a PC, or a phone that shares its screen).
+class RemoteScreen extends StatefulWidget {
+  const RemoteScreen({super.key, required this.peer});
+  final PeerView peer;
+
+  @override
+  State<RemoteScreen> createState() => _RemoteScreenState();
+}
+
+class _RemoteScreenState extends State<RemoteScreen>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver
+    implements TouchActions {
+  AppState get app => AppState.instance;
+  UiSettings get s => app.ui;
+  bool get pcHost => !widget.peer.isPhone;
+
+  late ProxyTarget _target;
+  ViewerChannel? _ctl;
+  ViewerChannel? _cur;
+  ViewerChannel? _jpeg;
+  H264Decoder? _h264;
+  final List<StreamSubscription<dynamic>> _subs = [];
+  Timer? _ping;
+  Timer? _retry;
+  late final Ticker _ticker;
+  final Stopwatch _clock = Stopwatch()..start();
+  bool _closing = false;
+  int _attempt = 0;
+
+  // video
+  String _codec = '';
+  int? _textureId;
+  final ValueNotifier<ui.Image?> _jpegImage = ValueNotifier(null);
+  bool _decoding = false;
+  Uint8List? _pendingJpeg;
+  Size _videoSize = const Size(1920, 1080);
+  bool _gotVideo = false;
+  String? _videoNote; // e.g. waiting for consent on the phone
+  int _screenW = 1920, _screenH = 1080;
+
+  // cursor + view
+  final CursorModel _cursor = CursorModel();
+  final ValueNotifier<Matrix4> _view = ValueNotifier(Matrix4.identity());
+  double _zoom = 1;
+  Offset _pan = Offset.zero;
+  Size _viewport = Size.zero;
+  Rect _videoRect = Rect.zero;
+  late final TouchController _touch = TouchController(this);
+  Offset _lastPointer = Offset.zero;
+
+  // status
+  String? _status = 'Connecting…';
+  bool _failed = false;
+  double _fps = 0, _kbps = 0, _rttMs = 0;
+  String _encoder = '', _decoder = '', _route = '';
+  int _jpegFrames = 0, _jpegBytes = 0;
+  DateTime _jpegStatT = DateTime.now();
+  bool _toolbarOpen = true;
+
+  // keyboards
+  bool _pcKeyboard = false;
+  static const _sentinel = '​​';
+  final TextEditingController _kb = TextEditingController(text: _sentinel);
+  final FocusNode _kbFocus = FocusNode();
+  String _kbLast = _sentinel;
+  String? _lastClip;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _ticker = createTicker((_) {
+      if (!_cursor.tick() && _ticker.isActive) _ticker.stop();
+    });
+    _touch.mode = (s.touchMode == 'direct' || !pcHost) ? TouchMode.direct : TouchMode.trackpad;
+    _touch.passthrough = !pcHost;
+    _cursor.predict = s.smoothCursor;
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (pcHost) {
+      SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+    }
+    if (s.keepScreenOn) AndroidBridge.keepScreenOn(true);
+    _kbFocus.addListener(() => setState(() {}));
+    _connect();
+  }
+
+  @override
+  void dispose() {
+    _closing = true;
+    WidgetsBinding.instance.removeObserver(this);
+    _retry?.cancel();
+    _closeAll();
+    _ticker.dispose();
+    _touch.dispose();
+    _cursor.dispose();
+    _jpegImage.value?.dispose();
+    _jpegImage.dispose();
+    _view.dispose();
+    _kb.dispose();
+    _kbFocus.dispose();
+    AndroidBridge.keepScreenOn(false);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations([]);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _pushClipboard();
+      if (_failed) _connect();
+    }
+  }
+
+  // ---------------------------------------------------------- connection --
+
+  Future<void> _connect() async {
+    _retry?.cancel();
+    if (_closing) return;
+    setState(() {
+      _status = _attempt == 0 ? 'Connecting to ${widget.peer.name}…' : 'Reconnecting to ${widget.peer.name}…';
+      _failed = false;
+    });
+    try {
+      await app.prepare(widget.peer.id);
+      _target = ProxyTarget(
+        port: app.proxyPort,
+        token: app.proxyToken,
+        device: widget.peer.id,
+        route: app.routeFor(widget.peer.id),
+      );
+      final ctl = await ViewerChannel.open(_target, Ch.control, {'clip': true});
+      _ctl = ctl;
+      _route = ctl.info['route'] as String? ?? '';
+      _screenW = (ctl.info['screen_w'] as num?)?.toInt() ?? _screenW;
+      _screenH = (ctl.info['screen_h'] as num?)?.toInt() ?? _screenH;
+      _subs.add(lines(ctl.stream).listen(_onControlLine,
+          onDone: () => _lost('Connection closed'), onError: (Object e) => _lost('Connection lost')));
+      if (pcHost) {
+        final cur = await ViewerChannel.open(_target, Ch.cursor, {'hz': 240});
+        _cur = cur;
+        final parser = PacketParser(_onCursorPacket);
+        _subs.add(cur.stream.listen(parser.add, onError: (_) {}));
+      }
+      await _startVideo(s.codec);
+      _ping?.cancel();
+      _ping = Timer.periodic(const Duration(seconds: 1), (_) {
+        _send('PING:${_clock.elapsedMicroseconds}');
+        _updateJpegStats();
+      });
+      _attempt = 0;
+      _pushClipboard();
+      if (mounted) setState(() => _status = null);
+    } on ChannelError catch (e) {
+      final permanent = e.reply.contains('unpaired') || e.reply.contains('bad_auth');
+      _lost(e.friendly, retry: !permanent);
+    } catch (e) {
+      _lost(e.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  Future<void> _startVideo(String codec) async {
+    _gotVideo = false;
+    _videoNote = null;
+    final opts = {...s.videoOptions(), if (!pcHost) 'max_height': s.phoneMaxSide};
+    if (codec == 'h264' && Platform.isAndroid) {
+      final dec = H264Decoder();
+      _h264 = dec;
+      final id = await dec.start(_target, opts, _onH264Event);
+      if (mounted) {
+        setState(() {
+          _codec = 'h264';
+          _textureId = id;
+        });
+      }
+    } else {
+      final ch = await ViewerChannel.open(_target, Ch.video, {...opts, 'codec': 'jpeg'});
+      _jpeg = ch;
+      _applyVideoInfo(ch.info);
+      final parser = PacketParser(_onJpegPacket);
+      _subs.add(ch.stream.listen(parser.add,
+          onDone: () => _lost('Video stream closed'), onError: (Object e) => _lost('Video lost')));
+      if (mounted) setState(() => _codec = 'jpeg');
+    }
+  }
+
+  Future<void> _stopVideo() async {
+    final h = _h264;
+    _h264 = null;
+    _textureId = null;
+    await h?.stop();
+    _jpeg?.close();
+    _jpeg = null;
+  }
+
+  Future<void> _fallbackToJpeg(String why) async {
+    await _stopVideo();
+    if (!mounted) return;
+    _snack('$why – using compatibility (JPEG) mode');
+    try {
+      await _startVideo('jpeg');
+    } catch (e) {
+      _lost('Video failed: $e');
+    }
+  }
+
+  void _closeAll() {
+    _ping?.cancel();
+    for (final x in _subs) {
+      x.cancel();
+    }
+    _subs.clear();
+    _ctl?.close();
+    _cur?.close();
+    _ctl = null;
+    _cur = null;
+    _stopVideo();
+  }
+
+  void _lost(String message, {bool retry = true}) {
+    if (_closing || !mounted || _failed) return;
+    _closeAll();
+    _attempt++;
+    setState(() {
+      _status = message;
+      _failed = true;
+    });
+    if (retry && _attempt <= 40) {
+      _retry = Timer(Duration(milliseconds: math.min(5000, 600 * _attempt)), _connect);
+    }
+  }
+
+  void _send(String cmd) => _ctl?.send(cmd);
+
+  void _onControlLine(String line) {
+    if (line.startsWith('PONG:')) {
+      final sent = int.tryParse(line.substring(5));
+      if (sent != null) {
+        _rttMs = (_clock.elapsedMicroseconds - sent) / 1000;
+        _cursor.rttMs = _rttMs;
+        if (s.showStats && mounted) setState(() {});
+      }
+    } else if (line.startsWith('CLIP:')) {
+      try {
+        final text = utf8.decode(base64Decode(line.substring(5)));
+        _lastClip = text;
+        Clipboard.setData(ClipboardData(text: text));
+      } catch (_) {}
+    } else if (line.startsWith('INFO ')) {
+      try {
+        final j = jsonDecode(line.substring(5)) as Map<String, dynamic>;
+        _screenW = (j['screen_w'] as num?)?.toInt() ?? _screenW;
+        _screenH = (j['screen_h'] as num?)?.toInt() ?? _screenH;
+      } catch (_) {}
+    }
+  }
+
+  /// Phone clipboard -> device (so Ctrl+V there pastes what you copied here).
+  Future<void> _pushClipboard({bool force = false}) async {
+    try {
+      final d = await Clipboard.getData(Clipboard.kTextPlain);
+      final t = d?.text;
+      if (t == null || t.isEmpty || (!force && t == _lastClip)) return;
+      _lastClip = t;
+      _send('CLIP:${base64Encode(utf8.encode(t))}');
+      if (force) _snack('Clipboard sent to ${widget.peer.name}');
+    } catch (_) {}
+  }
+
+  // --------------------------------------------------------------- video --
+
+  void _applyVideoInfo(Map<String, dynamic> info) {
+    final w = (info['width'] as num?)?.toDouble();
+    final h = (info['height'] as num?)?.toDouble();
+    if (w != null && h != null && w > 0 && h > 0 && mounted) setState(() => _videoSize = Size(w, h));
+    final enc = info['encoder'];
+    if (enc is String && enc.isNotEmpty) _encoder = enc;
+    final stats = info['stats'];
+    if (stats is Map) {
+      final rtt = (stats['rtt_ms'] as num?)?.toDouble();
+      if (rtt != null && rtt >= 0) _rttMs = rtt;
+      return;
+    }
+    final st = info['status'];
+    if (st is String && !_gotVideo) {
+      setState(() => _videoNote = switch (st) {
+            'waiting_consent' => 'Tap “Start now” on ${widget.peer.name} to share its screen',
+            'starting' => 'Starting ${widget.peer.name}’s screen…',
+            'denied' => 'Screen sharing was declined on ${widget.peer.name}',
+            'no_projection' => 'Screen sharing isn’t available on ${widget.peer.name}',
+            'no_frames' => 'Switching to another capture method…',
+            _ => null,
+          });
+    }
+  }
+
+  void _onH264Event(Map<String, dynamic> e) {
+    switch (e['event']) {
+      case 'hello':
+        final info = jsonDecode(e['info'] as String) as Map<String, dynamic>;
+        _applyVideoInfo(info);
+        if (info['codec'] != null && info['codec'] != 'h264') _fallbackToJpeg('That device has no H.264 encoder');
+      case 'config':
+        _applyVideoInfo(e.cast<String, dynamic>());
+      case 'decoder':
+        _decoder = '${e['name']}${e['low_latency'] == true ? ' (low-latency)' : ''}';
+      case 'stats':
+        _fps = (e['fps'] as num).toDouble();
+        _kbps = (e['kbps'] as num).toDouble();
+        final first = !_gotVideo && _fps > 0;
+        if (_fps > 0) {
+          _gotVideo = true;
+          _videoNote = null;
+        }
+        if ((first || s.showStats) && mounted) setState(() {});
+      case 'error':
+        final msg = e['message']?.toString() ?? 'error';
+        if (msg.startsWith('ERR')) {
+          _lost(ChannelError(msg).friendly, retry: !msg.contains('unpaired'));
+        } else if (!_gotVideo && msg.startsWith('decoder')) {
+          _fallbackToJpeg('Hardware decoding failed');
+        } else {
+          _lost('Video connection lost');
+        }
+      case 'closed':
+        _lost('Video stream closed');
+    }
+  }
+
+  void _onJpegPacket(int type, Uint8List payload) {
+    if (type == PacketType.config) {
+      _applyVideoInfo(jsonDecode(utf8.decode(payload)) as Map<String, dynamic>);
+      return;
+    }
+    if (type != PacketType.jpeg) return;
+    _jpegFrames++;
+    _jpegBytes += payload.length;
+    if (_decoding) {
+      _pendingJpeg = payload;
+      return;
+    }
+    _decodeJpeg(payload);
+  }
+
+  Future<void> _decodeJpeg(Uint8List bytes) async {
+    _decoding = true;
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      codec.dispose();
+      if (!mounted) {
+        frame.image.dispose();
+        return;
+      }
+      final old = _jpegImage.value;
+      _jpegImage.value = frame.image;
+      if (!_gotVideo) setState(() => _gotVideo = true);
+      if (old != null) SchedulerBinding.instance.addPostFrameCallback((_) => old.dispose());
+    } catch (_) {
+    } finally {
+      _decoding = false;
+    }
+    final next = _pendingJpeg;
+    _pendingJpeg = null;
+    if (next != null && mounted) _decodeJpeg(next);
+  }
+
+  void _updateJpegStats() {
+    if (_codec != 'jpeg') return;
+    final now = DateTime.now();
+    final secs = now.difference(_jpegStatT).inMilliseconds / 1000;
+    if (secs <= 0) return;
+    _fps = _jpegFrames / secs;
+    _kbps = _jpegBytes * 8 / 1000 / secs;
+    _jpegFrames = 0;
+    _jpegBytes = 0;
+    _jpegStatT = now;
+  }
+
+  /// Applies new quality settings to the running stream (no reconnect).
+  Future<void> _applyQuality({bool codecChanged = false}) async {
+    await app.saveUi();
+    if (codecChanged) {
+      await _stopVideo();
+      try {
+        await _startVideo(s.codec);
+      } catch (e) {
+        _lost('Video failed: $e');
+      }
+      return;
+    }
+    final line = 'SET ${jsonEncode(s.videoOptions())}';
+    if (_h264 != null) {
+      await _h264!.send(line);
+    } else {
+      _jpeg?.send(line);
+    }
+  }
+
+  // -------------------------------------------------------------- cursor --
+
+  void _onCursorPacket(int type, Uint8List p) {
+    final bd = ByteData.sublistView(p);
+    switch (type) {
+      case PacketType.cursorPos:
+        _cursor.server(Offset(bd.getFloat32(0), bd.getFloat32(4)));
+        _followCursor();
+      case PacketType.cursorShape:
+        _cursor.addShape(
+          bd.getUint32(0),
+          Offset(bd.getUint16(4).toDouble(), bd.getUint16(6).toDouble()),
+          Uint8List.sublistView(p, 8),
+        );
+      case PacketType.cursorCached:
+        _cursor.useShape(bd.getUint32(0));
+      case PacketType.cursorHidden:
+        _cursor.hide();
+    }
+  }
+
+  // ---------------------------------------------------------------- view --
+
+  void _setView(double zoom, Offset pan) {
+    zoom = zoom.clamp(1.0, 5.0);
+    final minX = _viewport.width - _viewport.width * zoom;
+    final minY = _viewport.height - _viewport.height * zoom;
+    pan = Offset(pan.dx.clamp(minX, 0.0), pan.dy.clamp(minY, 0.0));
+    if (zoom == _zoom && pan == _pan) return;
+    final wasZoomed = _zoom > 1.001;
+    _zoom = zoom;
+    _pan = pan;
+    _view.value = Matrix4.diagonal3Values(zoom, zoom, 1)..setTranslationRaw(pan.dx, pan.dy, 0);
+    if (wasZoomed != (_zoom > 1.001)) setState(() {});
+  }
+
+  /// When zoomed in trackpad mode, keep the cursor inside the visible area.
+  void _followCursor() {
+    if (_zoom <= 1.001 || _touch.mode != TouchMode.trackpad || _viewport.isEmpty) return;
+    final n = _cursor.pos;
+    final content = Offset(_videoRect.left + n.dx * _videoRect.width, _videoRect.top + n.dy * _videoRect.height);
+    final screen = _pan + content * _zoom;
+    final mx = _viewport.width * 0.18, my = _viewport.height * 0.18;
+    var dx = 0.0, dy = 0.0;
+    if (screen.dx < mx) dx = mx - screen.dx;
+    if (screen.dx > _viewport.width - mx) dx = (_viewport.width - mx) - screen.dx;
+    if (screen.dy < my) dy = my - screen.dy;
+    if (screen.dy > _viewport.height - my) dy = (_viewport.height - my) - screen.dy;
+    if (dx != 0 || dy != 0) _setView(_zoom, _pan + Offset(dx, dy));
+  }
+
+  Offset _localToNorm(Offset local) {
+    final content = (local - _pan) / _zoom;
+    return Offset(
+      ((content.dx - _videoRect.left) / _videoRect.width).clamp(0.0, 1.0),
+      ((content.dy - _videoRect.top) / _videoRect.height).clamp(0.0, 1.0),
+    );
+  }
+
+  // ------------------------------------------------------- touch actions --
+
+  @override
+  void move(double dx, double dy) {
+    final speed = math.sqrt(dx * dx + dy * dy);
+    final accel = s.pointerAccel ? 1 + ((speed - 2) / 10).clamp(0.0, 1.5) : 1.0;
+    // finger px -> PC px; scaled so the feel doesn't depend on the PC resolution
+    final gain = s.pointerSpeed * accel * (_screenW / 1920).clamp(0.6, 2.5);
+    final mx = dx * gain, my = dy * gain;
+    _send('MOVE:${mx.toStringAsFixed(2)},${my.toStringAsFixed(2)}');
+    _cursor.localMove(Offset(mx / _screenW, my / _screenH));
+    if (s.smoothCursor && !_ticker.isActive) _ticker.start();
+    _followCursor();
+  }
+
+  @override
+  void moveTo(Offset local) {
+    final n = _localToNorm(local);
+    _cursor.localJump(n);
+    _send('MOVETO:${n.dx.toStringAsFixed(5)},${n.dy.toStringAsFixed(5)}');
+  }
+
+  @override
+  void click(String button) {
+    if (!pcHost) {
+      if (button == 'right') _send('ACTION:back');
+      return;
+    }
+    _send('CLICK:${button.toUpperCase()}');
+  }
+
+  @override
+  void button(String button, bool down) => _send('${down ? 'DOWN' : 'UP'}:${button.toUpperCase()}');
+
+  @override
+  void scroll(double dx, double dy) {
+    const pxPerNotch = 40.0;
+    final sign = s.naturalScroll ? 1.0 : -1.0;
+    final v = sign * dy / pxPerNotch * s.scrollSpeed;
+    final h = -sign * dx / pxPerNotch * s.scrollSpeed;
+    final at = pcHost ? '' : () {
+      final n = _localToNorm(_lastPointer);
+      return ',${n.dx.toStringAsFixed(4)},${n.dy.toStringAsFixed(4)}';
+    }();
+    if (v.abs() > 0.001) _send('SCROLL:${v.toStringAsFixed(3)}$at');
+    if (h.abs() > 0.001) _send('HSCROLL:${h.toStringAsFixed(3)}$at');
+  }
+
+  @override
+  void zoom(double factor, Offset focal) {
+    final newZoom = (_zoom * factor).clamp(1.0, 5.0);
+    final pan = focal - (focal - _pan) * (newZoom / _zoom);
+    _setView(newZoom, pan);
+  }
+
+  @override
+  void panView(Offset delta) => _setView(_zoom, _pan + delta);
+
+  @override
+  void feedback() {
+    if (s.haptics) HapticFeedback.mediumImpact();
+  }
+
+  @override
+  void touch(String action, Offset local) {
+    final n = _localToNorm(local);
+    _send('TOUCH:$action,0,${n.dx.toStringAsFixed(5)},${n.dy.toStringAsFixed(5)}');
+  }
+
+  // ------------------------------------------------------------ keyboard --
+
+  void _onPcKey(String key, bool down) {
+    if (pcHost) {
+      _send('${down ? 'KEYDOWN' : 'KEYUP'}:$key');
+      return;
+    }
+    if (!down) return;
+    if (key.length == 1) {
+      _send('TYPE:$key');
+    } else if (key == 'space') {
+      _send('TYPE: ');
+    } else {
+      _send('KEY:$key');
+    }
+  }
+
+  void _toggleTextKeyboard() {
+    if (_kbFocus.hasFocus) {
+      _kbFocus.unfocus();
+    } else {
+      setState(() => _pcKeyboard = false);
+      _kbFocus.requestFocus();
+      SystemChannels.textInput.invokeMethod('TextInput.show');
+    }
+  }
+
+  /// Diffs the hidden text field to turn IME edits (including autocorrect
+  /// rewrites) into backspaces + typed text.
+  void _onKbChanged(String text) {
+    var p = 0;
+    while (p < _kbLast.length && p < text.length && _kbLast.codeUnitAt(p) == text.codeUnitAt(p)) {
+      p++;
+    }
+    final deletes = _kbLast.length - p;
+    final inserted = text.substring(p);
+    for (var i = 0; i < deletes; i++) {
+      _send('KEY:backspace');
+    }
+    if (inserted.isNotEmpty) {
+      final parts = inserted.replaceAll('\r', '').split('\n');
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].isNotEmpty) _send('TYPE:${parts[i]}');
+        if (i < parts.length - 1) _send('KEY:enter');
+      }
+    }
+    _kbLast = text;
+    final composing = _kb.value.composing;
+    if (!text.startsWith(_sentinel) || (text.length > 48 && !composing.isValid)) {
+      _kbLast = _sentinel;
+      _kb.value = const TextEditingValue(text: _sentinel, selection: TextSelection.collapsed(offset: _sentinel.length));
+    }
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 2)));
+  }
+
+  // ---------------------------------------------------------------- build --
+
+  @override
+  Widget build(BuildContext context) {
+    final insets = MediaQuery.of(context).viewInsets.bottom;
+    final kbHeight = math.min(300.0, MediaQuery.of(context).size.height * 0.48);
+    return PopScope(
+      canPop: true,
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        resizeToAvoidBottomInset: false,
+        body: Stack(
+          children: [
+            Positioned.fill(
+              bottom: _pcKeyboard ? kbHeight : 0,
+              child: _buildSurface(),
+            ),
+            Positioned(
+              left: 0,
+              top: 0,
+              width: 1,
+              height: 1,
+              child: IgnorePointer(
+                child: Opacity(
+                  opacity: 0,
+                  child: TextField(
+                    controller: _kb,
+                    focusNode: _kbFocus,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    keyboardType: TextInputType.multiline,
+                    maxLines: null,
+                    onChanged: _onKbChanged,
+                  ),
+                ),
+              ),
+            ),
+            if (s.showStats && _status == null) Positioned(left: 8, top: 8, child: _buildStats()),
+            Positioned(right: 8, top: 8, child: SafeArea(child: _buildToolbar())),
+            if (!pcHost && _status == null && !_pcKeyboard && !_kbFocus.hasFocus)
+              Positioned(left: 0, right: 0, bottom: 10, child: Center(child: _phoneNav())),
+            if (_kbFocus.hasFocus) Positioned(left: 0, right: 0, bottom: insets, child: _buildKeyBar()),
+            if (_pcKeyboard)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: SafeArea(
+                  top: false,
+                  child: PcKeyboard(onKey: _onPcKey, haptics: s.haptics, height: kbHeight),
+                ),
+              ),
+            if (_status == null && !_gotVideo)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: Center(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      const CircularProgressIndicator(),
+                      const SizedBox(height: 14),
+                      Text(_videoNote ?? 'Waiting for video…', textAlign: TextAlign.center),
+                    ]),
+                  ),
+                ),
+              ),
+            if (_status != null) Positioned.fill(child: _buildStatus()),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSurface() {
+    return LayoutBuilder(builder: (context, constraints) {
+      final viewport = constraints.biggest;
+      if (viewport != _viewport) {
+        _viewport = viewport;
+        WidgetsBinding.instance.addPostFrameCallback((_) => _setView(_zoom, _pan));
+      }
+      _videoRect = fitContain(viewport, _videoSize);
+      final Widget video;
+      if (_codec == 'h264' && _textureId != null) {
+        video = Texture(textureId: _textureId!, filterQuality: FilterQuality.medium);
+      } else if (_codec == 'jpeg') {
+        video = ValueListenableBuilder<ui.Image?>(
+          valueListenable: _jpegImage,
+          builder: (_, img, _) =>
+              img == null ? const SizedBox() : RawImage(image: img, fit: BoxFit.fill, filterQuality: FilterQuality.medium),
+        );
+      } else {
+        video = const SizedBox();
+      }
+      return Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (e) {
+          _lastPointer = e.localPosition;
+          _touch.down(e.pointer, e.localPosition, e.timeStamp);
+        },
+        onPointerMove: (e) {
+          _lastPointer = e.localPosition;
+          _touch.move(e.pointer, e.localPosition, e.timeStamp);
+        },
+        onPointerUp: (e) => _touch.up(e.pointer, e.localPosition, e.timeStamp),
+        onPointerCancel: (e) => _touch.cancel(e.pointer, e.timeStamp),
+        child: ClipRect(
+          child: ValueListenableBuilder<Matrix4>(
+            valueListenable: _view,
+            builder: (_, m, child) => Transform(transform: m, child: child),
+            child: Stack(
+              children: [
+                Positioned.fromRect(rect: _videoRect, child: RepaintBoundary(child: video)),
+                if (pcHost)
+                  Positioned.fill(
+                    child: RepaintBoundary(child: CustomPaint(painter: CursorPainter(_cursor, _videoRect, _videoSize))),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      );
+    });
+  }
+
+  Widget _buildStats() {
+    final codec = _codec == 'h264' ? 'H.264' : 'JPEG';
+    return IgnorePointer(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(6)),
+        child: Text(
+          '$codec ${_videoSize.width.toInt()}×${_videoSize.height.toInt()} · ${_fps.toStringAsFixed(0)} fps · '
+          '${(_kbps / 1000).toStringAsFixed(1)} Mbps · RTT ${_rttMs.toStringAsFixed(1)} ms · $_route\n'
+          '${_encoder.isEmpty ? '' : 'enc $_encoder  '}${_decoder.isEmpty ? '' : 'dec $_decoder'}',
+          style: const TextStyle(fontSize: 11, color: Colors.white, fontFeatures: [ui.FontFeature.tabularFigures()]),
+        ),
+      ),
+    );
+  }
+
+  Widget _tb(IconData icon, String tip, VoidCallback onTap, {bool active = false}) => IconButton(
+        tooltip: tip,
+        visualDensity: VisualDensity.compact,
+        onPressed: onTap,
+        icon: Icon(icon, size: 20, color: active ? const Color(0xFF818CF8) : Colors.white),
+      );
+
+  Widget _buildToolbar() {
+    final trackpad = _touch.mode == TouchMode.trackpad;
+    return Container(
+      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.55), borderRadius: BorderRadius.circular(24)),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_toolbarOpen) ...[
+            if (pcHost)
+              _tb(trackpad ? Icons.mouse_outlined : Icons.touch_app_outlined,
+                  trackpad ? 'Trackpad mode (tap for touch mode)' : 'Touch mode (tap for trackpad mode)', () {
+                setState(() => _touch.mode = trackpad ? TouchMode.direct : TouchMode.trackpad);
+                s.touchMode = _touch.mode == TouchMode.trackpad ? 'trackpad' : 'direct';
+                app.saveUi();
+                _snack(_touch.mode == TouchMode.trackpad
+                    ? 'Trackpad: drag = move · tap = click · 2 fingers = right click / scroll · long-press = drag'
+                    : 'Touch: tap where you want to click · drag = drag · long-press = right click');
+              }),
+            _tb(Icons.keyboard_alt_outlined, 'PC keyboard', () {
+              _kbFocus.unfocus();
+              setState(() => _pcKeyboard = !_pcKeyboard);
+            }, active: _pcKeyboard),
+            _tb(Icons.text_fields, 'Type text (phone keyboard)', _toggleTextKeyboard, active: _kbFocus.hasFocus),
+            _tb(Icons.tune, 'More', _openMenu),
+            _tb(Icons.close, 'Disconnect', () => Navigator.pop(context)),
+          ],
+          _tb(_toolbarOpen ? Icons.chevron_right : Icons.chevron_left, 'Toolbar',
+              () => setState(() => _toolbarOpen = !_toolbarOpen)),
+        ],
+      ),
+    );
+  }
+
+  Widget _phoneNav() {
+    Widget b(IconData i, String action, String tip) => IconButton(
+          tooltip: tip,
+          icon: Icon(i, color: Colors.white70, size: 22),
+          onPressed: () {
+            if (s.haptics) HapticFeedback.selectionClick();
+            _send('ACTION:$action');
+          },
+        );
+    return Container(
+      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.5), borderRadius: BorderRadius.circular(24)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        b(Icons.arrow_back_ios_new, 'back', 'Back'),
+        b(Icons.circle_outlined, 'home', 'Home'),
+        b(Icons.crop_square, 'recents', 'Recent apps'),
+      ]),
+    );
+  }
+
+  Widget _buildKeyBar() {
+    Widget k(String label, String key) => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 3),
+          child: ActionChip(
+            label: Text(label),
+            visualDensity: VisualDensity.compact,
+            onPressed: () {
+              if (s.haptics) HapticFeedback.selectionClick();
+              _send('KEY:$key');
+            },
+          ),
+        );
+    return Container(
+      color: const Color(0xEE16171C),
+      height: 46,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        children: [
+          k('Esc', 'esc'),
+          k('Tab', 'tab'),
+          k('Ctrl+C', 'ctrl+c'),
+          k('Ctrl+V', 'ctrl+v'),
+          k('Ctrl+Z', 'ctrl+z'),
+          k('Ctrl+A', 'ctrl+a'),
+          k('Del', 'delete'),
+          k('←', 'left'),
+          k('↑', 'up'),
+          k('↓', 'down'),
+          k('→', 'right'),
+          k('Home', 'home'),
+          k('End', 'end'),
+          k('Enter', 'enter'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatus() {
+    final retrying = _failed && _retry?.isActive == true;
+    return Container(
+      color: Colors.black87,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!_failed || retrying) const CircularProgressIndicator(),
+          if (_failed && !retrying) const Icon(Icons.link_off, size: 48, color: Colors.redAccent),
+          const SizedBox(height: 16),
+          Text(_status ?? '', textAlign: TextAlign.center, style: const TextStyle(fontSize: 15)),
+          if (retrying) ...[
+            const SizedBox(height: 6),
+            const Text('Retrying automatically…', style: TextStyle(color: Colors.white54)),
+          ],
+          if (_failed) ...[
+            const SizedBox(height: 20),
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              OutlinedButton(onPressed: () => Navigator.pop(context), child: const Text('Back')),
+              const SizedBox(width: 12),
+              FilledButton(
+                onPressed: () {
+                  _attempt = 0;
+                  _connect();
+                },
+                child: const Text('Reconnect now'),
+              ),
+            ]),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // ----------------------------------------------------------------- menu --
+
+  void _openMenu() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF15161B),
+      constraints: const BoxConstraints(maxWidth: 720),
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.7,
+        maxChildSize: 0.95,
+        builder: (ctx, scroll) => StatefulBuilder(builder: (ctx, set) {
+          void upd(VoidCallback f, {bool quality = false, bool codec = false}) {
+            set(f);
+            setState(() {});
+            if (quality || codec) {
+              _applyQuality(codecChanged: codec);
+            } else {
+              app.saveUi();
+            }
+          }
+
+          final actions = pcHost
+              ? const [
+                  ('Start', Icons.window, 'start'),
+                  ('Task view', Icons.view_carousel_outlined, 'taskview'),
+                  ('Switch app', Icons.swap_horiz, 'switchapp'),
+                  ('Desktop', Icons.desktop_windows_outlined, 'desktop'),
+                  ('Close app', Icons.close, 'close'),
+                  ('Task Mgr', Icons.monitor_heart_outlined, 'taskmgr'),
+                  ('Screenshot', Icons.screenshot_monitor, 'screenshot'),
+                  ('Explorer', Icons.folder_open, 'explorer'),
+                  ('Lock', Icons.lock_outline, 'lock'),
+                  ('Vol −', Icons.volume_down, 'voldown'),
+                  ('Vol +', Icons.volume_up, 'volup'),
+                  ('Mute', Icons.volume_off, 'mute'),
+                  ('Play/Pause', Icons.play_arrow, 'playpause'),
+                ]
+              : const [
+                  ('Back', Icons.arrow_back, 'back'),
+                  ('Home', Icons.home_outlined, 'home'),
+                  ('Recents', Icons.crop_square, 'recents'),
+                  ('Notifications', Icons.notifications_none, 'notifications'),
+                  ('Quick settings', Icons.tune, 'quicksettings'),
+                  ('Power menu', Icons.power_settings_new, 'power'),
+                  ('Lock', Icons.lock_outline, 'lock'),
+                  ('Screenshot', Icons.screenshot, 'screenshot'),
+                  ('Vol −', Icons.volume_down, 'voldown'),
+                  ('Vol +', Icons.volume_up, 'volup'),
+                ];
+          return ListView(
+            controller: scroll,
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            children: [
+              Center(
+                child: Container(
+                    width: 36, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2))),
+              ),
+              const SizedBox(height: 12),
+              Text(widget.peer.name, style: Theme.of(ctx).textTheme.titleLarge),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final (label, icon, action) in actions)
+                    ActionChip(
+                      avatar: Icon(icon, size: 18),
+                      label: Text(label),
+                      onPressed: () => _send('ACTION:$action'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, children: [
+                ActionChip(
+                  avatar: const Icon(Icons.folder_copy_outlined, size: 18),
+                  label: const Text('Files'),
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    Navigator.push(context, MaterialPageRoute(builder: (_) => FilesScreen(peer: widget.peer)));
+                  },
+                ),
+                ActionChip(
+                  avatar: const Icon(Icons.content_paste_go, size: 18),
+                  label: const Text('Send clipboard'),
+                  onPressed: () => _pushClipboard(force: true),
+                ),
+                if (_zoom > 1.001)
+                  ActionChip(
+                    avatar: const Icon(Icons.zoom_out_map, size: 18),
+                    label: const Text('Reset zoom'),
+                    onPressed: () => _setView(1, Offset.zero),
+                  ),
+              ]),
+              const Divider(height: 28),
+              _section(ctx, 'Picture'),
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 720, label: Text('720p')),
+                  ButtonSegment(value: 1080, label: Text('1080p')),
+                  ButtonSegment(value: 1440, label: Text('1440p')),
+                  ButtonSegment(value: 4320, label: Text('Native')),
+                ],
+                selected: {s.maxHeight},
+                onSelectionChanged: (v) => upd(() => s.maxHeight = v.first, quality: true),
+              ),
+              _slider(ctx, 'Frame rate', '${s.fps} fps', s.fps.toDouble(), 24, 144, 20,
+                  (v) => upd(() => s.fps = v.round(), quality: true)),
+              _slider(ctx, 'Quality (bitrate)', '${s.bitrateMbps.toStringAsFixed(0)} Mbps', s.bitrateMbps, 2, 50, 48,
+                  (v) => upd(() => s.bitrateMbps = v.roundToDouble(), quality: true)),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Compatibility mode (JPEG)'),
+                subtitle: const Text('Use only if the picture stays black'),
+                value: s.codec == 'jpeg',
+                onChanged: (v) => upd(() => s.codec = v ? 'jpeg' : 'h264', codec: true),
+              ),
+              if (pcHost) ...[
+                const Divider(height: 28),
+                _section(ctx, 'Pointer & touch'),
+                _slider(ctx, 'Cursor speed', '${s.pointerSpeed.toStringAsFixed(1)}×', s.pointerSpeed, 0.3, 4, 37,
+                    (v) => upd(() => s.pointerSpeed = (v * 10).roundToDouble() / 10)),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Pointer acceleration'),
+                  subtitle: const Text('Fast swipes travel further'),
+                  value: s.pointerAccel,
+                  onChanged: (v) => upd(() => s.pointerAccel = v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Smooth cursor (zero-lag prediction)'),
+                  value: s.smoothCursor,
+                  onChanged: (v) => upd(() {
+                    s.smoothCursor = v;
+                    _cursor.predict = v;
+                  }),
+                ),
+              ],
+              _slider(ctx, 'Scroll speed', '${s.scrollSpeed.toStringAsFixed(1)}×', s.scrollSpeed, 0.3, 3, 27,
+                  (v) => upd(() => s.scrollSpeed = (v * 10).roundToDouble() / 10)),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Natural scrolling'),
+                value: s.naturalScroll,
+                onChanged: (v) => upd(() => s.naturalScroll = v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Vibrate on keys and long-press'),
+                value: s.haptics,
+                onChanged: (v) => upd(() => s.haptics = v),
+              ),
+              const Divider(height: 28),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Show stats (fps, bitrate, latency)'),
+                value: s.showStats,
+                onChanged: (v) => upd(() => s.showStats = v),
+              ),
+            ],
+          );
+        }),
+      ),
+    );
+  }
+
+  Widget _section(BuildContext ctx, String t) => Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Text(t, style: Theme.of(ctx).textTheme.titleSmall?.copyWith(color: const Color(0xFF818CF8))),
+      );
+
+  Widget _slider(BuildContext ctx, String label, String value, double v, double min, double max, int div,
+      ValueChanged<double> onChanged) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [Expanded(child: Text(label)), Text(value, style: const TextStyle(color: Colors.white70))]),
+        Slider(value: v.clamp(min, max), min: min, max: max, divisions: div, onChanged: onChanged),
+      ]),
+    );
+  }
+}
