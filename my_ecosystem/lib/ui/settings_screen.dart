@@ -231,11 +231,6 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                 value: s.pointerAccel,
                 onChanged: (v) => _ui(() => s.pointerAccel = v),
               ),
-              SwitchListTile(
-                title: const Text('Smooth cursor (zero-lag prediction)'),
-                value: s.smoothCursor,
-                onChanged: (v) => _ui(() => s.smoothCursor = v),
-              ),
               _slider('Scroll speed', '${s.scrollSpeed.toStringAsFixed(1)}×', s.scrollSpeed, 0.3, 3, 27,
                   (v) => _ui(() => s.scrollSpeed = (v * 10).roundToDouble() / 10)),
               SwitchListTile(

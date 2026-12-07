@@ -48,7 +48,6 @@ class _RemoteScreenState extends State<RemoteScreen>
   final List<StreamSubscription<dynamic>> _subs = [];
   Timer? _ping;
   Timer? _retry;
-  late final Ticker _ticker;
   final Stopwatch _clock = Stopwatch()..start();
   bool _closing = false;
   int _attempt = 0;
@@ -73,6 +72,12 @@ class _RemoteScreenState extends State<RemoteScreen>
   Rect _videoRect = Rect.zero;
   late final TouchController _touch = TouchController(this);
   Offset _lastPointer = Offset.zero;
+  late final Ticker _follow = createTicker(_followTick); // zoomed view gliding after the cursor
+  Duration _followLast = Duration.zero;
+  int _followUntilUs = 0;
+  Offset? _pendingPointer; // newest position not sent yet (sends are paced)
+  int _pointerSentUs = -1 << 40;
+  Timer? _pointerTimer;
 
   // status
   String? _status = 'Connecting…';
@@ -95,12 +100,8 @@ class _RemoteScreenState extends State<RemoteScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _ticker = createTicker((_) {
-      if (!_cursor.tick() && _ticker.isActive) _ticker.stop();
-    });
     _touch.mode = (s.touchMode == 'direct' || !pcHost) ? TouchMode.direct : TouchMode.trackpad;
     _touch.passthrough = !pcHost;
-    _cursor.predict = s.smoothCursor;
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     if (pcHost) {
       SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
@@ -115,8 +116,9 @@ class _RemoteScreenState extends State<RemoteScreen>
     _closing = true;
     WidgetsBinding.instance.removeObserver(this);
     _retry?.cancel();
+    _pointerTimer?.cancel();
     _closeAll();
-    _ticker.dispose();
+    _follow.dispose();
     _touch.dispose();
     _cursor.dispose();
     _jpegImage.value?.dispose();
@@ -160,11 +162,13 @@ class _RemoteScreenState extends State<RemoteScreen>
       _route = ctl.info['route'] as String? ?? '';
       _screenW = (ctl.info['screen_w'] as num?)?.toInt() ?? _screenW;
       _screenH = (ctl.info['screen_h'] as num?)?.toInt() ?? _screenH;
+      _cursor.epsilon = 2.5 / math.max(1, math.min(_screenW, _screenH));
       _noteInput(ctl.info['input']);
       _subs.add(lines(ctl.stream).listen(_onControlLine,
           onDone: () => _lost('Connection closed'), onError: (Object e) => _lost('Connection lost')));
       if (pcHost) {
-        final cur = await ViewerChannel.open(_target, Ch.cursor, {'hz': 240});
+        // The pointer is drawn here; the PC's reports only matter for moves we didn't make.
+        final cur = await ViewerChannel.open(_target, Ch.cursor, {'hz': _route == 'remote' ? 20 : 240});
         _cur = cur;
         final parser = PacketParser(_onCursorPacket);
         _subs.add(cur.stream.listen(parser.add, onError: (_) {}));
@@ -257,7 +261,11 @@ class _RemoteScreenState extends State<RemoteScreen>
     }
   }
 
-  void _send(String cmd) => _ctl?.send(cmd);
+  /// Anything but a pointer move: the pending move goes first, so clicks land where the pointer is.
+  void _send(String cmd) {
+    _flushPointer();
+    _ctl?.send(cmd);
+  }
 
   void _onControlLine(String line) {
     if (line.startsWith('PONG:')) {
@@ -443,7 +451,7 @@ class _RemoteScreenState extends State<RemoteScreen>
     switch (type) {
       case PacketType.cursorPos:
         _cursor.server(Offset(bd.getFloat32(0), bd.getFloat32(4)));
-        _followCursor();
+        _keepCursorInView();
       case PacketType.cursorShape:
         _cursor.addShape(
           bd.getUint32(0),
@@ -472,12 +480,48 @@ class _RemoteScreenState extends State<RemoteScreen>
     if (wasZoomed != (_zoom > 1.001)) setState(() {});
   }
 
-  /// When zoomed in trackpad mode, keep the cursor inside the visible area.
-  void _followCursor() {
-    if (_zoom <= 1.001 || _touch.mode != TouchMode.trackpad || _viewport.isEmpty) return;
+  /// The cursor's position on screen (viewport coordinates, zoom applied).
+  Offset _cursorOnScreen() {
     final n = _cursor.pos;
     final content = Offset(_videoRect.left + n.dx * _videoRect.width, _videoRect.top + n.dy * _videoRect.height);
-    final screen = _pan + content * _zoom;
+    return _pan + content * _zoom;
+  }
+
+  /// Zoomed in trackpad mode, the picture glides under the cursor so the
+  /// cursor works its way to the middle of the screen while it moves (like
+  /// Chrome Remote Desktop) - never a jump - and stops at the remote screen's
+  /// edges. Settles shortly after the finger stops.
+  void _followCursor() {
+    if (_zoom <= 1.001 || _touch.mode != TouchMode.trackpad || _viewport.isEmpty) return;
+    _followUntilUs = _clock.elapsedMicroseconds + 450000;
+    if (!_follow.isActive) {
+      _followLast = Duration.zero;
+      _follow.start();
+    }
+  }
+
+  void _followTick(Duration elapsed) {
+    final dt = _followLast == Duration.zero ? 1 / 60 : (elapsed - _followLast).inMicroseconds / 1e6;
+    _followLast = elapsed;
+    if (_zoom <= 1.001 || _viewport.isEmpty) {
+      _follow.stop();
+      return;
+    }
+    final center = Offset(_viewport.width / 2, _viewport.height / 2);
+    final off = center - _cursorOnScreen();
+    // Exponential approach (time constant ~0.16 s): far from the middle it
+    // catches up quickly, close to it gently; frame-rate independent.
+    final k = 1 - math.exp(-dt.clamp(0.0, 0.05) / 0.16);
+    final before = _pan;
+    _setView(_zoom, _pan + off * k);
+    final stuck = (_pan - before).distance < 0.05; // centred, or at an edge
+    if (stuck && _clock.elapsedMicroseconds > _followUntilUs) _follow.stop();
+  }
+
+  /// The PC moved its pointer on its own: if it left the zoomed view, bring it back in.
+  void _keepCursorInView() {
+    if (_zoom <= 1.001 || _touch.mode != TouchMode.trackpad || _viewport.isEmpty || _touch.isActive) return;
+    final screen = _cursorOnScreen();
     final mx = _viewport.width * 0.18, my = _viewport.height * 0.18;
     var dx = 0.0, dy = 0.0;
     if (screen.dx < mx) dx = mx - screen.dx;
@@ -503,18 +547,38 @@ class _RemoteScreenState extends State<RemoteScreen>
     final accel = s.pointerAccel ? 1 + ((speed - 2) / 10).clamp(0.0, 1.5) : 1.0;
     // finger px -> PC px; scaled so the feel doesn't depend on the PC resolution
     final gain = s.pointerSpeed * accel * (_screenW / 1920).clamp(0.6, 2.5);
-    final mx = dx * gain, my = dy * gain;
-    _send('MOVE:${mx.toStringAsFixed(2)},${my.toStringAsFixed(2)}');
-    _cursor.localMove(Offset(mx / _screenW, my / _screenH));
-    if (s.smoothCursor && !_ticker.isActive) _ticker.start();
+    final p = _cursor.moveBy(Offset(dx * gain / _screenW, dy * gain / _screenH));
+    _sendPointer(p);
     _followCursor();
+  }
+
+  /// Absolute, so a lost or late message can't put the PC's pointer anywhere
+  /// but where ours is. Paced (only the newest position matters): fewer, fuller
+  /// messages over the internet, and nothing queues up behind a slow link.
+  void _sendPointer(Offset n) {
+    _pendingPointer = n;
+    final interval = _route == 'remote' ? 16000 : 4000; // µs
+    final wait = _pointerSentUs + interval - _clock.elapsedMicroseconds;
+    if (wait <= 0) {
+      _flushPointer();
+    } else {
+      _pointerTimer ??= Timer(Duration(microseconds: wait), _flushPointer);
+    }
+  }
+
+  void _flushPointer() {
+    _pointerTimer?.cancel();
+    _pointerTimer = null;
+    final n = _pendingPointer;
+    if (n == null) return;
+    _pendingPointer = null;
+    _pointerSentUs = _clock.elapsedMicroseconds;
+    _ctl?.send('MOVETO:${n.dx.toStringAsFixed(5)},${n.dy.toStringAsFixed(5)}');
   }
 
   @override
   void moveTo(Offset local) {
-    final n = _localToNorm(local);
-    _cursor.localJump(n);
-    _send('MOVETO:${n.dx.toStringAsFixed(5)},${n.dy.toStringAsFixed(5)}');
+    _sendPointer(_cursor.moveTo(_localToNorm(local)));
   }
 
   @override
@@ -545,13 +609,17 @@ class _RemoteScreenState extends State<RemoteScreen>
 
   @override
   void zoom(double factor, Offset focal) {
+    _follow.stop(); // the fingers drive the view now
     final newZoom = (_zoom * factor).clamp(1.0, 5.0);
     final pan = focal - (focal - _pan) * (newZoom / _zoom);
     _setView(newZoom, pan);
   }
 
   @override
-  void panView(Offset delta) => _setView(_zoom, _pan + delta);
+  void panView(Offset delta) {
+    _follow.stop();
+    _setView(_zoom, _pan + delta);
+  }
 
   @override
   void feedback() {
@@ -1026,15 +1094,6 @@ class _RemoteScreenState extends State<RemoteScreen>
                   subtitle: const Text('Fast swipes travel further'),
                   value: s.pointerAccel,
                   onChanged: (v) => upd(() => s.pointerAccel = v),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Smooth cursor (zero-lag prediction)'),
-                  value: s.smoothCursor,
-                  onChanged: (v) => upd(() {
-                    s.smoothCursor = v;
-                    _cursor.predict = v;
-                  }),
                 ),
               ],
               _slider(ctx, 'Scroll speed', '${s.scrollSpeed.toStringAsFixed(1)}×', s.scrollSpeed, 0.3, 3, 27,

@@ -119,7 +119,9 @@ class HostServer:
     def _cursor(self, conn: socket.socket, req: dict):
         send_line(conn, "OK " + json.dumps({**self.info(), "ch": "cursor"}))
         tune(conn)
-        hz = max(30, min(480, int(req.get("hz", 240))))
+        # Viewers draw the pointer themselves; positions only matter for moves they didn't
+        # make, and each one is a packet of its own (a load on a slow mobile link).
+        hz = max(10, min(120, int(req.get("hz", 120))))
         interval = 1.0 / hz
         sent_shapes: set[int] = set()
         bitmaps: dict[int, tuple[bytes, int, int] | None] = {}

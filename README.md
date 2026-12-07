@@ -116,12 +116,12 @@ Screens open inside the Ecosystem window. Use **＋** to open more devices as ta
 
 | Gesture | Trackpad mode (default) | Touch mode |
 |---|---|---|
-| 1 finger | move the cursor (with prediction) | drag there |
+| 1 finger | move the cursor (drawn on the phone: instant, and never out of step with the PC) | drag there |
 | tap | left click | click there |
 | long-press (+ drag) | hold the button (drag & drop) | right click |
 | 2-finger tap / 3-finger tap | right / middle click | same |
 | 2-finger drag | scroll (vertical + horizontal) | same |
-| pinch | zoom the view (it follows the cursor) | same |
+| pinch | zoom the view (while you move, it glides to keep the cursor in the middle) | same |
 
 Toolbar (top right):
 - **Trackpad / touch:** switch modes.
@@ -221,7 +221,7 @@ ecosystem_ai/
   |---|---|
   | `control` | input lines: `MOVE`, `MOVETO`, `TOUCH`, `KEYDOWN`/`KEYUP`, `TYPE`, `SCROLL`, `ACTION`, `CLIP`, `PING` |
   | `video` | `[u8 type][u32 len][payload]`: CONFIG (incl. live stats), H264, JPEG. The viewer sends `ACK <n>` per frame, `KEYFRAME` and `SET {…}` |
-  | `cursor` | cursor shape (PNG), position up to 240 Hz, hidden |
+  | `cursor` | cursor shape (PNG), position (up to 120 Hz; 20 Hz over Remote), hidden |
   | `files` / `xfer` | browsing and bulk data |
 
 - **Latency:** no B-frames or lookahead (one captured frame = one access unit); a newest-frame mailbox between capture and encode; capture aligned to the display refresh; low-latency decoders that output every frame at once (phone decoders get a rewritten SPS saying "no reordering"); video decoded straight into a texture with no Dart copy; ACK-based flow control with adaptive bitrate.

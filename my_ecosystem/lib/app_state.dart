@@ -29,7 +29,6 @@ class UiSettings {
   bool pointerAccel = true;
   bool naturalScroll = true;
   double scrollSpeed = 1.0;
-  bool smoothCursor = true;
   String touchMode = 'trackpad'; // trackpad | direct
   bool haptics = true;
   bool showStats = false;
@@ -52,7 +51,6 @@ class UiSettings {
         'pointerAccel': pointerAccel,
         'naturalScroll': naturalScroll,
         'scrollSpeed': scrollSpeed,
-        'smoothCursor': smoothCursor,
         'touchMode': touchMode,
         'haptics': haptics,
         'showStats': showStats,
@@ -76,7 +74,6 @@ class UiSettings {
     pointerAccel = v('pointerAccel', pointerAccel);
     naturalScroll = v('naturalScroll', naturalScroll);
     scrollSpeed = (j['scrollSpeed'] as num?)?.toDouble() ?? scrollSpeed;
-    smoothCursor = v('smoothCursor', smoothCursor);
     touchMode = v('touchMode', touchMode);
     haptics = v('haptics', haptics);
     showStats = v('showStats', showStats);
