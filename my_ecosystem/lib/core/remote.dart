@@ -537,28 +537,27 @@ class _Tunnel {
     }
   }
 
+  static const _chunk = 16 << 10; // SCTP message size every WebRTC stack accepts
+  static const _high = 512 << 10; // stop reading the socket once this much waits to be sent...
+  static const _low = 128 << 10; // ...and resume when the queue drained to this
+
   void _bridge(RTCDataChannel dc, Socket sock, {required bool waitOpen}) {
     try {
       sock.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
     final opened = Completer<void>();
     if (!waitOpen || dc.state == RTCDataChannelState.RTCDataChannelOpen) opened.complete();
-    var buffered = 0;
+    var buffered = 0; // estimate: grows as we send, refreshed from the channel when high
     var closed = false;
+    StreamSubscription<Uint8List>? sub;
     void shut() {
       if (closed) return;
       closed = true;
+      sub?.cancel();
       sock.destroy();
       dc.close();
     }
 
-    dc.bufferedAmountLowThreshold = 256 << 10;
-    StreamSubscription<Uint8List>? sub;
-    dc.onBufferedAmountChange = (cur, _) => buffered = cur;
-    dc.onBufferedAmountLow = (cur) {
-      buffered = cur;
-      if (sub?.isPaused == true) sub!.resume();
-    };
     dc.onDataChannelState = (s) {
       remoteLog('${dc.label} $s');
       if (s == RTCDataChannelState.RTCDataChannelOpen && !opened.isCompleted) opened.complete();
@@ -586,17 +585,31 @@ class _Tunnel {
       sub!.pause();
       try {
         await opened.future;
-        for (var off = 0; off < data.length; off += 16384) {
-          final end = min(off + 16384, data.length);
-          await dc.send(RTCDataChannelMessage.fromBinary(Uint8List.sublistView(data, off, end)));
-          buffered += end - off;
+        // Queue every chunk at once (platform calls keep their order) instead
+        // of waiting for each one: no idle round trip between chunks.
+        final sends = <Future<void>>[
+          for (var off = 0; off < data.length; off += _chunk)
+            dc.send(RTCDataChannelMessage.fromBinary(Uint8List.sublistView(data, off, min(off + _chunk, data.length)))),
+        ];
+        await Future.wait(sends);
+        buffered += data.length;
+        // Back-pressure. Ask the channel directly how much is still queued:
+        // the "buffered amount" events never arrive on Windows, and waiting
+        // for them froze every stream after its first megabyte.
+        if (buffered >= _high) {
+          buffered = await dc.getBufferedAmount();
+          var pause = 1;
+          while (!closed && buffered > _low) {
+            await Future<void>.delayed(Duration(milliseconds: pause));
+            pause = min(pause * 2, 16);
+            buffered = await dc.getBufferedAmount();
+          }
         }
       } catch (_) {
         shut();
         return;
       }
-      // Stay paused while the SCTP send buffer is full (onBufferedAmountLow resumes).
-      if (buffered < (1 << 20)) sub.resume();
+      if (!closed) sub.resume();
     }, onDone: shut, onError: (_) => shut(), cancelOnError: true);
   }
 
