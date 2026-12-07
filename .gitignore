@@ -1,31 +1,32 @@
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-
-# Virtual environments
-.env
-.venv
-env/
+.venv/
 venv/
-ENV/
-env.bak/
-venv.bak/
+env/
 
-# IDEs and Editors
+# Editors / IDEs
 .vscode/
 .idea/
+*.iml
 *.swp
-*.swo
 
-# Project specific output
-graphify-out/
+# Release builds (python build.py) and PyInstaller work files
+dist/
+build/
+*.spec
 
-# Massive size folders for this specific project (Flutter/Dart inside my_ecosystem)
+# Flutter / Dart (the app lives in my_ecosystem/)
 my_ecosystem/build/
 my_ecosystem/.dart_tool/
+my_ecosystem/.flutter-plugins-dependencies
 my_ecosystem/windows/flutter/ephemeral/
-my_ecosystem/linux/flutter/ephemeral/
-my_ecosystem/macos/Flutter/ephemeral/
 my_ecosystem/android/.gradle/
+my_ecosystem/android/.kotlin/
+my_ecosystem/android/build/
+my_ecosystem/android/app/.cxx/
+my_ecosystem/android/local.properties
+
+# Local tools / generated analysis
+tools/
+graphify-out/
