@@ -154,6 +154,8 @@ python build.py android     # dist\Ecosystem-Android.apk (+ -32bit, -x86_64)
 python build.py all
 ```
 
+Quit Ecosystem first if it runs from `dist\Ecosystem-Windows` (tray icon > *Quit Ecosystem*; closing the window only hides it): Windows can't replace the files of a running app, so the build stops and asks.
+
 **Development**
 
 ```

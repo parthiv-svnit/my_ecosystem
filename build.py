@@ -50,13 +50,32 @@ def build_engine() -> Path:
     return WORK / "dist" / "ecosystem-engine"
 
 
+def move_aside(folder: Path, to: Path):
+    """Windows won't delete files a running program uses: deleting the app folder while
+    Ecosystem runs from it gets halfway and leaves a broken app. Renaming the folder is
+    all or nothing, so a running app stops the build here with nothing changed."""
+    try:
+        folder.rename(to)
+    except OSError:
+        sys.exit(f"\n{folder} is in use: Ecosystem is still running from it (closing its window only "
+                 "hides it in the tray). Right-click its tray icon > Quit Ecosystem (or end Ecosystem "
+                 "and ecosystem-engine in Task Manager), then run this again.")
+
+
 def build_windows():
+    target = DIST / "Ecosystem-Windows"
+    old = DIST / "Ecosystem-Windows.old"
+    shutil.rmtree(old, ignore_errors=True)  # left behind by an earlier build
+    if old.exists():
+        sys.exit(f"\nDelete {old} (left from an earlier build), then run this again.")
+    if target.exists():  # find out now, not after the long build
+        move_aside(target, old)
+        old.rename(target)
     run(["flutter", "build", "windows", "--release"], cwd=APP)
     release = APP / "build" / "windows" / "x64" / "runner" / "Release"
     engine = build_engine()
-    target = DIST / "Ecosystem-Windows"
     if target.exists():
-        shutil.rmtree(target)
+        move_aside(target, old)  # the app may have been started meanwhile
     shutil.copytree(release, target)
     shutil.copytree(engine, target / "engine")
     adb_dir = find_adb_dir()
@@ -68,6 +87,7 @@ def build_windows():
         print(f"bundled adb from {adb_dir}")
     else:
         print("adb not found: Wired (USB) mode will need Android platform-tools on the PC")
+    shutil.rmtree(old, ignore_errors=True)
     zip_base = DIST / "Ecosystem-Windows-x64"
     shutil.make_archive(str(zip_base), "zip", target)
     print(f"\nWindows app: {target / 'Ecosystem.exe'}\nPortable zip: {zip_base}.zip")
