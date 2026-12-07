@@ -1,5 +1,5 @@
 name: my_ecosystem
-description: "A new Flutter project."
+description: "Ecosystem - control, share screens and move files between your phone and PC."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -34,6 +34,18 @@ dependencies:
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
+  file_picker: ^13.4.1
+  path_provider: ^2.1.6
+  shared_preferences: ^2.5.5
+  basic_utils: ^5.8.2
+  crypto: ^3.0.8
+  flutter_webrtc: ^1.7.0
+  mqtt_client: ^10.14.0
+  device_info_plus: ^13.3.0
+  desktop_drop: 0.8.4
+  window_manager: ^0.5.2
+  tray_manager: ^0.5.3
+  pointycastle: ^4.0.0
 
 dev_dependencies:
   flutter_test:
@@ -45,6 +57,7 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
+  fake_async: ^1.3.3
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
@@ -56,6 +69,9 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+  assets:
+    - assets/tray.ico
+    - assets/icon.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:
