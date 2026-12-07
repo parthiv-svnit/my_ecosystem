@@ -1,0 +1,463 @@
+package com.example.my_ecosystem
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.view.Surface
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Socket
+import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** Where the pixels come from: MediaProjection (the app) or a mirror display (the shell helper). */
+interface CaptureSource {
+    /** Display size in its current rotation, and its density. */
+    fun displaySize(): Triple<Int, Int, Int>
+
+    /** Mirrors the screen into [surface] (w x h). */
+    fun attach(surface: Surface, w: Int, h: Int, dpi: Int): Boolean
+
+    fun detach(surface: Surface)
+
+    /** Makes the display draw one fresh frame (after frames were skipped). */
+    fun refresh() {}
+
+    /** False once the source can't deliver frames any more (e.g. the projection was stopped). */
+    val alive: Boolean get() = true
+
+    /** Blocks until the source can deliver (e.g. screen-capture consent); false = give up. */
+    fun prepare(stream: VideoStream): Boolean = true
+
+    /** No frame arrived after attaching: true = re-attached another way, false = give up, null = keep waiting. */
+    fun noFrames(surface: Surface): Boolean? = null
+
+    /** Frames are flowing with the current method. */
+    fun gotFrames() {}
+}
+
+/**
+ * One viewer's live H.264 stream from the hardware encoder.
+ *
+ * Wire (after the `OK {json}` line): `[type u8][len u32 BE][payload]`,
+ * type 0 = JSON config / status / stats, type 4 = one Annex-B access unit.
+ * Viewer -> host lines: `KEYFRAME`, `SET {json}`, `ACK <frames received>`.
+ *
+ * Flow control (viewers that send ACKs): when the oldest unacknowledged frame
+ * is older than the link's base round trip plus a small budget, new frames are
+ * skipped at the encoder input (PARAMETER_KEY_SUSPEND - the stream stays
+ * decodable and nothing piles up in socket buffers), and the bitrate steps
+ * down to what the link actually delivers; it climbs back while the link keeps
+ * up. Latency stays close to the network round trip on any link, and the
+ * picture is as sharp as the link allows.
+ */
+class VideoStream(
+    private val sock: Socket,
+    private val input: InputStream,
+    private val out: OutputStream,
+    hello: JSONObject,
+    private val source: CaptureSource,
+    private val log: (String) -> Unit = {},
+) {
+    companion object {
+        const val PKT_CONFIG = 0
+        const val PKT_H264 = 4
+        private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+        private const val RING = 512
+        private const val MIN_BITRATE = 1_500_000
+        private const val SEC = 1_000_000_000L
+        private const val MS = 1_000_000L
+
+        fun readLine(input: InputStream): String {
+            val b = ByteArrayOutputStream()
+            while (b.size() < 65536) {
+                val x = input.read()
+                if (x < 0) throw IOException("closed")
+                if (x == '\n'.code) break
+                b.write(x)
+            }
+            return b.toString("UTF-8").trimEnd('\r')
+        }
+    }
+
+    @Volatile
+    var running = true
+        private set
+    @Volatile private var restart = false
+    @Volatile private var maxSide = hello.optInt("max_height", 0) // 0 = native resolution
+    @Volatile private var fps = hello.optInt("fps", 60).coerceIn(10, 120)
+    @Volatile private var target = mbps(hello.optDouble("bitrate_mbps", 12.0))
+    @Volatile private var bitrate = target
+    private val acks = hello.optBoolean("ack", false)
+    private val startLevel = hello.optInt("enc_level", 0).coerceIn(0, 2) // diagnostics
+    private val outLock = Object()
+    @Volatile private var codec: MediaCodec? = null
+
+    // ---- flow control (guarded by fc) ----
+    private val fc = Object()
+    private val sendTimes = LongArray(RING)
+    private val sendSizes = IntArray(RING)
+    private var sent = 0L
+    private var acked = 0L
+    private var rttMinCur = Long.MAX_VALUE
+    private var rttMinPrev = Long.MAX_VALUE
+    private var rttBucketStart = 0L
+    private var lastRtt = 0L
+    @Volatile private var suspended = false
+    private var suspendStart = 0L
+    private var suspendedNs = 0L
+    private var windowStart = 0L
+    private var windowBytes = 0L
+    private var windowFrames = 0
+    private var calm = 0
+
+    private fun mbps(v: Double) = (v * 1e6).toInt().coerceIn(MIN_BITRATE, 120_000_000)
+
+    fun close() {
+        running = false
+        try {
+            sock.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun send(type: Int, payload: ByteArray) {
+        synchronized(outLock) {
+            out.write(type)
+            out.write(payload.size ushr 24); out.write(payload.size ushr 16); out.write(payload.size ushr 8); out.write(payload.size)
+            out.write(payload)
+            out.flush()
+        }
+    }
+
+    private fun config(j: JSONObject) = send(PKT_CONFIG, j.toString().toByteArray())
+
+    fun status(s: String) = config(JSONObject().put("status", s))
+
+    /** Runs until the viewer leaves or the source dies. The caller has sent `OK`. */
+    fun run() {
+        thread(name = "video-ctl", isDaemon = true) { readControl() }
+        try {
+            if (!source.prepare(this)) return
+            while (running && source.alive) {
+                if (!encode()) Thread.sleep(400)
+            }
+        } catch (e: Exception) {
+            log("video: ${e.message}")
+        } finally {
+            running = false
+            close()
+        }
+    }
+
+    // ------------------------------------------------------------- encoder --
+
+    private fun align(v: Int, a: Int) = max(a, v / a * a)
+
+    /** Video size for the display: native (or capped by the viewer), within what the encoder supports. */
+    private fun videoSize(caps: MediaCodecInfo.VideoCapabilities?, dw: Int, dh: Int): Pair<Int, Int> {
+        var scale = 1.0
+        val cap = maxSide
+        if (cap > 0 && max(dw, dh) > cap) scale = cap.toDouble() / max(dw, dh)
+        val wa = max(16, caps?.widthAlignment ?: 16)
+        val ha = max(16, caps?.heightAlignment ?: 16)
+        for (i in 0 until 24) {
+            val w = align((dw * scale).roundToInt(), wa)
+            val h = align((dh * scale).roundToInt(), ha)
+            val ok = caps == null || try {
+                caps.areSizeAndRateSupported(w, h, fps.toDouble()) || (i > 8 && caps.isSizeSupported(w, h))
+            } catch (_: Exception) {
+                true
+            }
+            if (ok) return Pair(w, h)
+            scale *= 0.9
+        }
+        return Pair(align((dw * scale).roundToInt(), 16), align((dh * scale).roundToInt(), 16))
+    }
+
+    private fun format(w: Int, h: Int, level: Int, caps: MediaCodecInfo.CodecCapabilities?) =
+        MediaFormat.createVideoFormat(MIME, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
+            // keep frames coming on a static screen so a (re)started decoder gets a picture
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+            if (level <= 1) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // realtime
+                if (Build.VERSION.SDK_INT >= 29) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+                if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
+            }
+            if (level == 0 && caps != null) {
+                // High profile: noticeably sharper text at the same bitrate (no B-frames on MediaCodec by default)
+                val high = caps.profileLevels.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }
+                if (high.isNotEmpty()) {
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                    setInteger(MediaFormat.KEY_LEVEL, high.maxOf { it.level })
+                }
+            }
+        }
+
+    /** One encoder lifetime: until the display rotates, settings change or the viewer leaves. */
+    private fun encode(): Boolean {
+        restart = false
+        val geometry = source.displaySize()
+        val (dw, dh, dpi) = geometry
+        val c = MediaCodec.createEncoderByType(MIME)
+        val caps = try {
+            c.codecInfo.getCapabilitiesForType(MIME)
+        } catch (_: Exception) {
+            null
+        }
+        val (w, h) = videoSize(caps?.videoCapabilities, dw, dh)
+        var surface: Surface? = null
+        for (level in startLevel..2) {
+            try {
+                c.configure(format(w, h, level, caps), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surface = c.createInputSurface()
+                break
+            } catch (e: Exception) {
+                log("encoder config $level failed: ${e.message}")
+                try {
+                    c.reset()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (surface == null) {
+            c.release()
+            status("encoder_failed")
+            return false
+        }
+        c.start()
+        codec = c
+        suspended = false
+        if (!source.attach(surface, w, h, dpi * w / max(1, dw))) {
+            try { c.stop() } catch (_: Exception) {}
+            c.release(); surface.release(); codec = null
+            status("capture_failed")
+            return false
+        }
+        config(JSONObject().put("width", w).put("height", h).put("encoder", c.name).put("fps", fps)
+            .put("bitrate_kbps", bitrate / 1000).put("flow", acks))
+        log("video ${w}x$h@$fps ${bitrate / 1000}kbps via ${c.name}")
+        val info = MediaCodec.BufferInfo()
+        var csd: ByteArray? = null
+        var lastCheck = 0L
+        var attachedAt = System.nanoTime()
+        var frames = 0
+        try {
+            while (running && !restart && source.alive) {
+                val idx = c.dequeueOutputBuffer(info, 20_000)
+                val now = System.nanoTime()
+                if (now - lastCheck > 250 * MS) {
+                    lastCheck = now
+                    if (source.displaySize() != geometry) restart = true // rotation / resolution change
+                    adapt(now)
+                    if (frames == 0 && now - attachedAt > 1500 * MS) {
+                        attachedAt = now
+                        if (source.noFrames(surface) == false) {
+                            status("no_frames")
+                            running = false
+                        }
+                    }
+                }
+                if (idx < 0) {
+                    if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) log("encoder output format: ${c.outputFormat}")
+                    evaluate(now)
+                    continue
+                }
+                if (frames < 2) log("encoder output: size=${info.size} flags=${info.flags}")
+                val buf = c.getOutputBuffer(idx)
+                if (buf != null && info.size > 0) {
+                    val data = ByteArray(info.size)
+                    buf.position(info.offset)
+                    buf.get(data)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        csd = data
+                    } else {
+                        val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                        val pkt = if (key && csd != null && !Sps.startsWithSps(data)) csd + data else data
+                        send(PKT_H264, pkt)
+                        sentFrame(pkt.size)
+                        if (frames++ == 0) source.gotFrames()
+                    }
+                }
+                c.releaseOutputBuffer(idx, false)
+            }
+        } finally {
+            source.detach(surface)
+            try { c.stop() } catch (_: Exception) {}
+            try { c.release() } catch (_: Exception) {}
+            surface.release()
+            codec = null
+        }
+        return true
+    }
+
+    private fun params(b: Bundle) {
+        try {
+            codec?.setParameters(b)
+        } catch (_: Exception) {
+        }
+    }
+
+    // -------------------------------------------------------- flow control --
+
+    private fun sentFrame(size: Int) {
+        val now = System.nanoTime()
+        synchronized(fc) {
+            sent++
+            val i = (sent % RING).toInt()
+            sendTimes[i] = now
+            sendSizes[i] = size
+            windowFrames++
+        }
+        evaluate(now)
+    }
+
+    private fun onAck(n: Long) {
+        val now = System.nanoTime()
+        synchronized(fc) {
+            if (n <= acked || n > sent) return
+            var s = acked + 1
+            while (s <= n) {
+                if (sent - s < RING) windowBytes += sendSizes[(s % RING).toInt()]
+                s++
+            }
+            if (sent - n < RING) {
+                val rtt = now - sendTimes[(n % RING).toInt()]
+                lastRtt = rtt
+                if (now - rttBucketStart > 10 * SEC) {
+                    rttMinPrev = rttMinCur
+                    rttMinCur = Long.MAX_VALUE
+                    rttBucketStart = now
+                }
+                rttMinCur = min(rttMinCur, rtt)
+            }
+            acked = n
+        }
+        evaluate(now)
+    }
+
+    private fun baseRtt(): Long {
+        val m = min(rttMinCur, rttMinPrev)
+        return if (m == Long.MAX_VALUE) 40 * MS else m
+    }
+
+    private fun setSuspended(s: Boolean, now: Long) {
+        if (s == suspended) return
+        suspended = s
+        if (s) suspendStart = now else suspendedNs += now - suspendStart
+        params(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_SUSPEND, if (s) 1 else 0) })
+        if (!s) source.refresh() // the frame that was skipped last may be the one on screen now
+    }
+
+    /** Skip frames while the link is behind: nothing queues up, so latency stays low. */
+    private fun evaluate(now: Long) {
+        if (!acks) return
+        synchronized(fc) {
+            val inflight = sent - acked
+            val frame = SEC / max(1, fps)
+            val budget = baseRtt() + max(30 * MS, 2 * frame)
+            val age = if (inflight > 0) now - sendTimes[((acked + 1) % RING).toInt()] else 0L
+            val known = min(rttMinCur, rttMinPrev) != Long.MAX_VALUE
+            val behind = if (known) inflight > 0 && age > budget else inflight >= 8 // no RTT sample yet
+            if (!suspended && (inflight >= RING / 2 || behind)) {
+                setSuspended(true, now)
+            } else if (suspended && (inflight == 0L || age < budget / 2)) {
+                setSuspended(false, now)
+            }
+        }
+    }
+
+    /** Once a second: fit the bitrate to the link, report stats to the viewer. */
+    private fun adapt(now: Long) {
+        val stats: JSONObject
+        synchronized(fc) {
+            if (windowStart == 0L) {
+                windowStart = now
+                return
+            }
+            val span = now - windowStart
+            if (span < SEC) return
+            val susp = suspendedNs + if (suspended) now - suspendStart else 0L
+            val frac = susp.toDouble() / span
+            val goodput = windowBytes * 8.0 * SEC / span
+            var next = bitrate
+            if (acks && frac > 0.04) {
+                calm = 0
+                next = max(MIN_BITRATE, max(bitrate / 2, min((bitrate * 0.8).toInt(), (goodput * 0.9).toInt())))
+            } else if (acks) {
+                calm++
+                if (calm >= 2 && bitrate < target) next = min(target, (bitrate * 1.15).toInt() + 300_000)
+            }
+            if (!acks) next = target
+            if (next != bitrate && abs(next - bitrate) > bitrate / 25) {
+                bitrate = next
+                params(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, next) })
+            }
+            stats = JSONObject()
+                .put("rtt_ms", if (lastRtt > 0) lastRtt / MS else -1)
+                .put("base_ms", baseRtt() / MS)
+                .put("bitrate_kbps", bitrate / 1000)
+                .put("fps", (windowFrames * SEC / span).toInt())
+                .put("skipped", (frac * 100).roundToInt())
+            windowStart = now
+            windowBytes = 0
+            windowFrames = 0
+            suspendedNs = 0
+            if (suspended) suspendStart = now
+        }
+        try {
+            config(JSONObject().put("stats", stats))
+        } catch (_: Exception) {
+            close()
+        }
+    }
+
+    // ------------------------------------------------------ viewer -> host --
+
+    private fun readControl() {
+        try {
+            while (running) {
+                val line = readLine(input).trim()
+                when {
+                    line.startsWith("ACK ") -> line.substring(4).trim().toLongOrNull()?.let { onAck(it) }
+                    line.equals("KEYFRAME", true) -> {
+                        params(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                        source.refresh()
+                    }
+                    line.startsWith("SET ") -> apply(JSONObject(line.substring(4)))
+                }
+            }
+        } catch (_: Exception) {
+            close()
+        }
+    }
+
+    private fun apply(j: JSONObject) {
+        val newSide = j.optInt("max_height", maxSide)
+        val newFps = j.optInt("fps", fps).coerceIn(10, 120)
+        if (j.has("bitrate_mbps")) {
+            target = mbps(j.optDouble("bitrate_mbps"))
+            if (!acks || bitrate > target) {
+                bitrate = target
+                params(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate) })
+            }
+        }
+        if (newSide != maxSide || newFps != fps) {
+            maxSide = newSide
+            fps = newFps
+            restart = true
+        }
+    }
+}

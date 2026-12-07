@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Lets your paired Ecosystem devices (your PC) control this phone: taps, swipes, system buttons and typing. Nothing is collected or sent anywhere else, and it only works while you share this screen with a device you paired.</string>
+    <string name="accessibility_label">Ecosystem remote control</string>
+</resources>
