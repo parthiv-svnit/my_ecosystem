@@ -1,0 +1,751 @@
+"""Screen host: lets a paired device see and control this PC.
+
+The engine only listens on 127.0.0.1. Remote devices never talk to it
+directly: the Ecosystem app's node authenticates them (TLS + pairing keys)
+and then opens a local connection here, starting with
+
+    HELLO {"token": <engine token>, "ch": "control"|"video"|"cursor", "peer": <name>, ...}
+
+and the engine answers `OK {json}` or `ERR <reason>`.
+
+control  text lines, client -> host (see CommandHandler); host -> client: PONG, CLIP
+video    framed packets host -> client; client -> host lines: KEYFRAME, SET {json}
+cursor   framed packets host -> client
+"""
+
+import base64
+import hmac
+import json
+import logging
+import socket
+import struct
+import threading
+import time
+
+from . import win32
+from .capture import Capturer
+from .codecs import H264Encoder, JpegEncoder, pick_h264_encoder, scaled_size
+from .wire import PacketType, read_line, send_line, send_packet, tune
+
+log = logging.getLogger("host")
+
+
+class HostServer:
+    def __init__(self, token: str, emit):
+        self.token = token
+        self.emit = emit          # emit(dict): event to the app
+        self.allow_control = True
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(32)
+        self.port = self.sock.getsockname()[1]
+        self._sessions: dict[int, dict] = {}
+        self._lock = threading.Lock()
+        self._next_id = 0
+
+    def serve_forever(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    # --------------------------------------------------------- handshake --
+
+    def _handle(self, conn: socket.socket):
+        conn.settimeout(5)
+        try:
+            line = read_line(conn)
+            if not line.startswith("HELLO"):
+                send_line(conn, "ERR bad_hello")
+                return conn.close()
+            req = json.loads(line[5:].strip() or "{}")
+            if not isinstance(req, dict) or not hmac.compare_digest(
+                    str(req.get("token", "")).encode(), self.token.encode()):
+                send_line(conn, "ERR bad_token")
+                return conn.close()
+        except (OSError, ConnectionError, ValueError):
+            return conn.close()
+        conn.settimeout(None)
+        ch = req.get("ch")
+        handler = {"control": self._control, "video": self._video, "cursor": self._cursor}.get(ch)
+        if handler is None:
+            send_line(conn, "ERR unknown_channel")
+            return conn.close()
+        with self._lock:
+            self._next_id += 1
+            sid = self._next_id
+            self._sessions[sid] = {"ch": ch, "peer": req.get("peer", "?"), "peer_id": req.get("peer_id")}
+        self.emit({"event": "host_session", "state": "open", "id": sid, "ch": ch,
+                   "peer": req.get("peer", "?"), "peer_id": req.get("peer_id")})
+        try:
+            handler(conn, req)
+        except (OSError, ConnectionError):
+            pass
+        except Exception:  # noqa: BLE001
+            log.exception("%s channel crashed", ch)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            with self._lock:
+                self._sessions.pop(sid, None)
+            self.emit({"event": "host_session", "state": "closed", "id": sid, "ch": ch,
+                       "peer": req.get("peer", "?"), "peer_id": req.get("peer_id")})
+
+    @staticmethod
+    def info() -> dict:
+        _, _, w, h = win32.primary_monitor_rect()
+        enc = pick_h264_encoder()
+        return {"platform": "windows", "screen_w": w, "screen_h": h, "host": socket.gethostname(),
+                "h264": enc is not None, "encoder": enc[0] if enc else "jpeg"}
+
+    # ----------------------------------------------------------- control --
+
+    def _control(self, conn: socket.socket, req: dict):
+        send_line(conn, "OK " + json.dumps({**self.info(), "ch": "control"}))
+        tune(conn)
+        CommandHandler(conn, req, self).run()
+
+    # ------------------------------------------------------------- video --
+
+    def _video(self, conn: socket.socket, req: dict):
+        VideoSession(conn, req).run()
+
+    # ------------------------------------------------------------ cursor --
+
+    def _cursor(self, conn: socket.socket, req: dict):
+        send_line(conn, "OK " + json.dumps({**self.info(), "ch": "cursor"}))
+        tune(conn)
+        hz = max(30, min(480, int(req.get("hz", 240))))
+        interval = 1.0 / hz
+        sent_shapes: set[int] = set()
+        bitmaps: dict[int, tuple[bytes, int, int] | None] = {}
+        last_handle = last_pos = last_visible = None
+        last_send = 0.0
+        while True:
+            t0 = time.perf_counter()
+            visible, handle, x, y = win32.cursor_info()
+            if visible != last_visible:
+                if not visible:
+                    send_packet(conn, PacketType.CURSOR_HIDDEN)
+                last_pos = None  # a position packet tells the client it is visible again
+            last_visible = visible
+            if visible and handle != last_handle:
+                if handle in sent_shapes:
+                    send_packet(conn, PacketType.CURSOR_CACHED, struct.pack(">I", handle & 0xFFFFFFFF))
+                else:
+                    if handle not in bitmaps:
+                        bitmaps[handle] = win32.cursor_bitmap(handle)
+                    bmp = bitmaps[handle]
+                    if bmp:
+                        png, hx, hy = bmp
+                        send_packet(conn, PacketType.CURSOR_SHAPE,
+                                    struct.pack(">IHH", handle & 0xFFFFFFFF, hx, hy) + png)
+                        sent_shapes.add(handle)
+                last_handle = handle
+                last_pos = None
+            if visible:
+                left, top, w, h = win32.primary_monitor_rect()
+                pos = ((x - left) / max(1, w), (y - top) / max(1, h))
+                if pos != last_pos or t0 - last_send > 1.0:  # on change + 1 Hz heartbeat
+                    send_packet(conn, PacketType.CURSOR_POS, struct.pack(">ff", *pos))
+                    last_pos, last_send = pos, t0
+            elapsed = time.perf_counter() - t0
+            if elapsed < interval:
+                time.sleep(interval - elapsed)
+
+
+# ================================================================ CONTROL ==
+
+_PC_ACTIONS = {
+    "volup": "volumeup", "voldown": "volumedown", "mute": "volumemute",
+    "playpause": "mediaplaypause", "next": "medianext", "prev": "mediaprev",
+    "start": "win", "desktop": "win+d", "taskview": "win+tab", "screenshot": "win+shift+s",
+    "explorer": "win+e", "settings": "win+i", "run": "win+r", "taskmgr": "ctrl+shift+esc",
+    "switchapp": "alt+tab", "close": "alt+f4", "back": "browserback", "home": "win+d",
+    "recents": "win+tab", "notifications": "win+n", "quicksettings": "win+a",
+}
+
+
+class CommandHandler:
+    """Input protocol (client -> host), one command per line:
+
+    MOVE:dx,dy              relative move in PC pixels (the client applies speed/acceleration)
+    MOVETO:nx,ny            absolute move, normalised 0..1 on the streamed monitor
+    CLICK:LEFT|RIGHT|MIDDLE|X1|X2
+    DOWN:<button> / UP:<button>
+    SCROLL:notches          vertical wheel, fractional notches (+ = up)
+    HSCROLL:notches         horizontal wheel (+ = right)
+    ZOOM:notches            ctrl + wheel
+    TYPE:text               unicode text
+    KEY:ctrl+c              tap a key / combo
+    KEYDOWN:name / KEYUP:name   hold / release a single key (physical keyboard)
+    ACTION:name             system action (volup, playpause, start, lock, ...)
+    CLIP:<base64 utf-8>     set this PC's clipboard
+    PING:token              -> PONG:token
+    RELEASE                 release every held key / button
+    """
+
+    def __init__(self, sock: socket.socket, req: dict, server: HostServer):
+        self.sock = sock
+        self.server = server
+        self.sens = float(req.get("sensitivity", 1.0))
+        self._acc = [0.0, 0.0]
+        self._wheel = [0.0, 0.0]
+        self._buttons: set[str] = set()
+        self._keys: set[str] = set()
+        self._send_lock = threading.Lock()
+        self._clip_sync = bool(req.get("clip", False))
+        self._last_clip_set = None
+        self._alive = True
+
+    def _reply(self, text: str):
+        with self._send_lock:
+            send_line(self.sock, text)
+
+    def run(self):
+        if self._clip_sync:
+            threading.Thread(target=self._watch_clipboard, daemon=True).start()
+        buf = b""
+        try:
+            while True:
+                data = self.sock.recv(65536)
+                if not data:
+                    break
+                buf += data
+                *lines, buf = buf.split(b"\n")
+                for raw in lines:
+                    line = raw.decode("utf-8", "replace").rstrip("\r")
+                    if line:
+                        try:
+                            self.handle(line)
+                        except Exception as e:  # noqa: BLE001 - one bad command must not kill the session
+                            log.debug("bad command %r: %s", line, e)
+        except OSError:
+            pass
+        finally:
+            self._alive = False
+            self.release_all()
+
+    def release_all(self):
+        for b in list(self._buttons):  # never leave a button or key stuck down
+            win32.mouse_button(b, down=False)
+        for k in list(self._keys):
+            win32.key_event(k, False)
+        self._buttons.clear()
+        self._keys.clear()
+
+    def _watch_clipboard(self):
+        seq = win32.clipboard_seq()
+        while self._alive:
+            time.sleep(0.4)
+            s = win32.clipboard_seq()
+            if s == seq:
+                continue
+            seq = s
+            text = win32.get_clipboard_text()
+            if text and text != self._last_clip_set and len(text) < 1_000_000:
+                try:
+                    self._reply("CLIP:" + base64.b64encode(text.encode("utf-8")).decode())
+                except OSError:
+                    return
+
+    def _wheel_ticks(self, idx: int, notches: float) -> int:
+        self._wheel[idx] += notches * win32.WHEEL_DELTA
+        ticks = int(self._wheel[idx])
+        self._wheel[idx] -= ticks
+        return ticks
+
+    def handle(self, line: str):
+        action, _, val = line.partition(":")
+        action = action.upper()
+        allowed = self.server.allow_control
+        if action == "PING":
+            self._reply("PONG:" + val)
+        elif action == "CLIP":
+            text = base64.b64decode(val).decode("utf-8", "replace")
+            self._last_clip_set = text
+            win32.set_clipboard_text(text)
+        elif not allowed:
+            return
+        elif action == "MOVE":
+            dx, dy = (float(v) for v in val.split(","))
+            self._acc[0] += dx * self.sens
+            self._acc[1] += dy * self.sens
+            ix, iy = int(self._acc[0]), int(self._acc[1])
+            if ix or iy:
+                self._acc[0] -= ix
+                self._acc[1] -= iy
+                x, y = win32.get_cursor_pos()
+                win32.mouse_move_to(x + ix, y + iy)
+        elif action == "MOVETO":
+            nx, ny = (min(1.0, max(0.0, float(v))) for v in val.split(","))
+            left, top, w, h = win32.primary_monitor_rect()
+            win32.mouse_move_to(left + nx * (w - 1), top + ny * (h - 1))
+        elif action == "CLICK":
+            win32.mouse_button(val or "left")
+        elif action in ("DOWN", "UP"):
+            b = (val or "left").lower()
+            win32.mouse_button(b, down=action == "DOWN")
+            (self._buttons.add if action == "DOWN" else self._buttons.discard)(b)
+        elif action == "TOUCH":
+            # TOUCH:down|move|up,id,nx,ny - a touchscreen client in direct mode
+            kind, _pid, nx, ny = val.split(",")[:4]
+            self.handle(f"MOVETO:{nx},{ny}")
+            if kind in ("down", "up"):
+                self.handle(f"{kind.upper()}:LEFT")
+        elif action == "SCROLL":  # SCROLL:notches[,nx,ny]
+            win32.mouse_wheel(self._wheel_ticks(0, float(val.split(",")[0])))
+        elif action == "HSCROLL":
+            win32.mouse_wheel(self._wheel_ticks(1, float(val.split(",")[0])), horizontal=True)
+        elif action == "ZOOM":
+            ticks = self._wheel_ticks(0, float(val.split(",")[0]))
+            if ticks:
+                win32.key_event("ctrl", True)
+                win32.mouse_wheel(ticks)
+                win32.key_event("ctrl", False)
+        elif action == "TYPE":
+            win32.type_text(val)
+        elif action == "KEY":
+            win32.key_combo(val)
+        elif action in ("KEYDOWN", "KEYUP"):
+            name = val.strip().lower()
+            if win32.key_event(name, action == "KEYDOWN"):
+                (self._keys.add if action == "KEYDOWN" else self._keys.discard)(name)
+        elif action == "ACTION":
+            name = val.strip().lower()
+            if name == "lock":
+                win32.user32.LockWorkStation()
+            elif name in _PC_ACTIONS:
+                win32.key_combo(_PC_ACTIONS[name])
+        elif action == "RELEASE":
+            self.release_all()
+
+
+# ================================================================== VIDEO ==
+
+
+class _LatestFrame:
+    """Single-slot mailbox: the encoder always takes the newest capture."""
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._frame = None
+        self._seq = 0
+
+    def put(self, frame):
+        with self._cv:
+            self._frame = frame
+            self._seq += 1
+            self._cv.notify()
+
+    def take(self, last_seq: int, timeout: float):
+        with self._cv:
+            if self._seq == last_seq:
+                self._cv.wait(timeout)
+            return self._frame, self._seq
+
+    def peek(self):
+        with self._cv:
+            return self._frame, self._seq
+
+    def repeat(self):
+        """Re-offer the current frame (e.g. so a keyframe goes out on a static screen)."""
+        with self._cv:
+            if self._frame is not None:
+                self._seq += 1
+                self._cv.notify()
+
+
+class _SharedCapture:
+    """One screen capture for every viewer of this PC.
+
+    Starting a Windows Graphics Capture session while another one is still
+    shutting down crashes the capture library, which used to happen on every
+    reconnect. All viewers share one session; it stays open for a few seconds
+    after the last viewer leaves, so a reconnect also gets frames instantly.
+    """
+
+    LINGER = 10.0
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._cap: Capturer | None = None
+        self._sinks: list = []
+        self._interval = None
+        self._close_timer: threading.Timer | None = None
+
+    def _sink(self, frame):
+        for s in list(self._sinks):
+            try:
+                s(frame)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def acquire(self, sink, wgc_interval_ms) -> Capturer:
+        with self._lock:
+            if self._close_timer:
+                self._close_timer.cancel()
+                self._close_timer = None
+            if sink not in self._sinks:
+                self._sinks.append(sink)
+            if self._cap is None or self._cap.closed:
+                self._open(wgc_interval_ms)
+            elif self._cap.last_frame is not None:
+                sink(self._cap.last_frame)  # a joining viewer gets the current picture at once
+            return self._cap
+
+    def _open(self, interval):
+        if self._cap is not None:
+            self._cap.close()
+            time.sleep(0.3)  # let the old session finish tearing down
+        self._interval = interval
+        self._cap = Capturer(sink=self._sink, wgc_interval_ms=interval)
+
+    def check(self) -> Capturer | None:
+        """Reopens a push session that Windows ended (display change, ...)."""
+        with self._lock:
+            if self._cap is not None and self._cap.closed and self._sinks:
+                self._open(self._interval)
+            return self._cap
+
+    def grab(self):
+        with self._lock:
+            if self._cap is None:
+                return None, False
+            return self._cap.grab()
+
+    def release(self, sink):
+        with self._lock:
+            if sink in self._sinks:
+                self._sinks.remove(sink)
+            if not self._sinks and self._close_timer is None:
+                self._close_timer = threading.Timer(self.LINGER, self._close_idle)
+                self._close_timer.daemon = True
+                self._close_timer.start()
+
+    def _close_idle(self):
+        with self._lock:
+            self._close_timer = None
+            if not self._sinks and self._cap is not None:
+                self._cap.close()
+                self._cap = None
+
+
+SHARED_CAPTURE = _SharedCapture()
+
+
+class VideoSession:
+    """One viewer's stream.
+
+    Flow control (viewers that send `ACK <frames>`): a frame is only encoded
+    while the oldest unacknowledged one is younger than the link's base round
+    trip plus a small budget. Otherwise the newest capture waits in the
+    mailbox, so nothing queues up in socket buffers and the picture never lags
+    behind; the bitrate follows what the link actually delivers.
+    """
+
+    MAX_FPS = 240
+    MIN_BITRATE = 1.5e6
+
+    def __init__(self, sock: socket.socket, req: dict):
+        self.sock = sock
+        self.running = threading.Event()
+        self.running.set()
+        self.mailbox = _LatestFrame()
+        self.keyframe = threading.Event()
+        self.restart_capture = threading.Event()
+        self.lock = threading.Lock()
+        codec = str(req.get("codec", "h264")).lower()
+        if codec == "h264" and pick_h264_encoder() is None:
+            codec = "jpeg"
+        self.codec = codec
+        self._apply(req)
+        self.enc_fps = self.fps
+        self.acks = bool(req.get("ack"))
+        # flow control state
+        self.fc = threading.Condition()
+        self.sent = 0
+        self.acked = 0
+        self.send_times: dict[int, float] = {}
+        self.send_sizes: dict[int, int] = {}
+        self.rtt_min = [float("inf"), float("inf")]  # current / previous 10 s bucket
+        self.rtt_bucket = time.perf_counter()
+        self.last_rtt = 0.0
+        self.rate = self.bitrate          # bitrate in use (<= self.bitrate, the target)
+        self.win_start = time.perf_counter()
+        self.win_bytes = 0
+        self.win_frames = 0
+        self.win_skipped = 0.0
+        self.calm = 0
+
+    def _apply(self, opts: dict):
+        self.fps = int(min(self.MAX_FPS, max(5, int(opts.get("fps", getattr(self, "fps", 60))))))
+        self.max_h = int(opts.get("max_height", getattr(self, "max_h", 1080)))
+        self.bitrate = float(opts.get("bitrate_mbps", getattr(self, "bitrate", 12e6) / 1e6)) * 1e6
+        self.quality = int(opts.get("jpeg_quality", getattr(self, "quality", 80)))
+        if getattr(self, "rate", None) is not None and self.rate > self.bitrate:
+            self.rate = self.bitrate
+
+    def run(self):
+        _, _, sw, sh = win32.primary_monitor_rect()
+        w, h = scaled_size(sw, sh, self.max_h)
+        send_line(self.sock, "OK " + json.dumps({**HostServer.info(), "ch": "video", "codec": self.codec,
+                                                 "width": w, "height": h, "fps": self.fps}))
+        tune(self.sock, sndbuf=512 * 1024)
+        threading.Thread(target=self._control_reader, daemon=True).start()
+        threading.Thread(target=self._capture_loop, daemon=True).start()
+        try:
+            self._encode_loop()
+        finally:
+            self.running.clear()
+            with self.fc:
+                self.fc.notify_all()
+
+    def _control_reader(self):
+        """Client -> host requests on the video socket."""
+        try:
+            while self.running.is_set():
+                line = read_line(self.sock).strip()
+                up = line.upper()
+                if up.startswith("ACK "):
+                    try:
+                        self._on_ack(int(line[4:].strip()))
+                    except ValueError:
+                        pass
+                elif up == "KEYFRAME":
+                    self.keyframe.set()
+                    self.mailbox.repeat()  # don't wait for the screen to change
+                elif up.startswith("SET "):
+                    opts = json.loads(line[4:])
+                    with self.lock:
+                        old_fps = self.fps
+                        self._apply(opts)
+                        if self.fps != old_fps:
+                            self.restart_capture.set()
+                    self.keyframe.set()
+                    self.mailbox.repeat()
+        except (OSError, ConnectionError, ValueError):
+            self.running.clear()
+            with self.fc:
+                self.fc.notify_all()
+
+    # ------------------------------------------------------- flow control --
+
+    def _on_ack(self, n: int):
+        now = time.perf_counter()
+        with self.fc:
+            if n <= self.acked or n > self.sent:
+                return
+            for k in range(self.acked + 1, n + 1):
+                self.win_bytes += self.send_sizes.pop(k, 0)
+                t = self.send_times.pop(k, None)
+                if k == n and t is not None:
+                    rtt = now - t
+                    self.last_rtt = rtt
+                    if now - self.rtt_bucket > 10:
+                        self.rtt_min = [float("inf"), self.rtt_min[0]]
+                        self.rtt_bucket = now
+                    self.rtt_min[0] = min(self.rtt_min[0], rtt)
+            self.acked = n
+            self.fc.notify_all()
+
+    def _base_rtt(self) -> float:
+        m = min(self.rtt_min)
+        return 0.04 if m == float("inf") else m
+
+    def _budget(self) -> float:
+        return self._base_rtt() + max(0.03, 2.0 / max(1, self.enc_fps))
+
+    def _congested(self, now: float) -> bool:
+        inflight = self.sent - self.acked
+        if inflight <= 0:
+            return False
+        if inflight >= 120:
+            return True
+        if min(self.rtt_min) == float("inf"):
+            return inflight >= 8  # no round-trip sample yet: just cap what's in flight
+        oldest = self.send_times.get(self.acked + 1)
+        return oldest is not None and now - oldest > self._budget()
+
+    def _wait_for_link(self) -> float:
+        """Blocks while the link is behind; returns the time spent waiting."""
+        if not self.acks:
+            return 0.0
+        t0 = time.perf_counter()
+        with self.fc:
+            start_acked = self.acked
+            while self.running.is_set() and self._congested(time.perf_counter()):
+                self.fc.wait(0.005)
+                if time.perf_counter() - t0 > 2.0 and self.acked == start_acked:
+                    # No acknowledgement for 2 s: don't freeze on a viewer that stopped
+                    # acking; forget what's in flight and continue with a keyframe.
+                    self.acked = self.sent
+                    self.send_times.clear()
+                    self.send_sizes.clear()
+                    self.keyframe.set()
+                    break
+        return time.perf_counter() - t0
+
+    def _sent(self, size: int):
+        with self.fc:
+            self.sent += 1
+            self.send_times[self.sent] = time.perf_counter()
+            self.send_sizes[self.sent] = size
+            self.win_frames += 1
+
+    def _adapt(self, enc) -> None:
+        """Once a second: fit the bitrate to the link and report stats."""
+        now = time.perf_counter()
+        span = now - self.win_start
+        if span < 1.0:
+            return
+        with self.fc:
+            frac = self.win_skipped / span
+            goodput = self.win_bytes * 8 / span
+            frames = self.win_frames
+            self.win_start, self.win_bytes, self.win_frames, self.win_skipped = now, 0, 0, 0.0
+        new = self.rate
+        if self.acks and frac > 0.04:
+            self.calm = 0
+            new = max(self.MIN_BITRATE, max(self.rate / 2, min(self.rate * 0.8, goodput * 0.9)))
+        elif self.acks:
+            self.calm += 1
+            if self.calm >= 2 and self.rate < self.bitrate:
+                new = min(self.bitrate, self.rate * 1.15 + 3e5)
+        else:
+            new = self.bitrate
+        if abs(new - self.rate) > self.rate / 25:
+            self.rate = new
+            if isinstance(enc, H264Encoder):
+                enc.set_bitrate(new)
+        stats = {"rtt_ms": round(self.last_rtt * 1000) if self.last_rtt else -1,
+                 "base_ms": round(self._base_rtt() * 1000), "bitrate_kbps": round(self.rate / 1000),
+                 "fps": frames, "skipped": round(frac * 100)}
+        send_packet(self.sock, PacketType.CONFIG, json.dumps({"stats": stats}).encode())
+
+    # ------------------------------------------------------------ capture --
+
+    def _capture_loop(self):
+        while self.running.is_set():
+            self.restart_capture.clear()
+            fps = self.fps
+            # Windows composes (and WGC delivers) frames on display refreshes, so a push
+            # source gets a whole number of refreshes per frame: e.g. 60 fps asked on a
+            # 144 Hz panel -> every 2nd refresh = 72 fps. The encoder is told that rate.
+            hz = win32.refresh_rate()
+            k = max(1, int(hz / fps + 1e-6))
+            wgc_interval = max(1, int(k * 1000 / hz) - 1)
+            cap = SHARED_CAPTURE.acquire(self.mailbox.put, wgc_interval)
+            self.enc_fps = round(hz / k) if cap.push else fps
+            log.info("video: capture=%s codec=%s fps=%d (display %d Hz)", cap.backend, self.codec,
+                     self.enc_fps, hz)
+            try:
+                if cap.push:
+                    # Frames arrive via the sink as Windows composes them. On a static screen
+                    # the last one is re-offered shortly after a change (so every decoder
+                    # shows the final picture at once), then every 0.5 s.
+                    offered = 0.0
+                    while self.running.is_set() and not self.restart_capture.is_set():
+                        time.sleep(0.05)
+                        cap = SHARED_CAPTURE.check()
+                        if cap is None:
+                            break
+                        now = time.perf_counter()
+                        idle = now - max(cap.last_push, offered)
+                        since_change = now - cap.last_push
+                        if cap.last_frame is not None and (
+                                (0.1 < since_change < 0.16 and offered < cap.last_push) or idle > 0.5):
+                            offered = now
+                            self.mailbox.put(cap.last_frame)
+                    continue
+                interval = 1.0 / fps
+                next_t = time.perf_counter()
+                idle_resend = 0.0
+                while self.running.is_set() and not self.restart_capture.is_set():
+                    frame, changed = SHARED_CAPTURE.grab()
+                    now = time.perf_counter()
+                    if frame is not None and (changed or now - idle_resend > 0.5):
+                        idle_resend = now
+                        self.mailbox.put(frame)
+                    next_t += interval
+                    delay = next_t - time.perf_counter()
+                    if delay > 0:
+                        time.sleep(delay)
+                    else:
+                        next_t = time.perf_counter()
+            finally:
+                SHARED_CAPTURE.release(self.mailbox.put)
+
+    def _make_encoder(self, src_w, src_h):
+        w, h = scaled_size(src_w, src_h, self.max_h)
+        if self.codec == "h264":
+            return H264Encoder(src_w, src_h, w, h, self.enc_fps, self.rate)
+        return JpegEncoder(src_w, src_h, w, h, self.quality)
+
+    def _encode_loop(self):
+        enc = None
+        enc_key = None
+        seq = 0
+        slow_sends = 0
+        next_ok = 0.0
+        try:
+            while self.running.is_set():
+                frame, new_seq = self.mailbox.take(seq, timeout=0.25)
+                if enc is not None:
+                    self._adapt(enc)
+                if frame is None or new_seq == seq:
+                    continue
+                waited = self._wait_for_link()
+                if waited:
+                    with self.fc:
+                        self.win_skipped += waited
+                    frame, new_seq = self.mailbox.peek()  # the newest picture, not a stale one
+                wait = next_ok - time.perf_counter()
+                if wait > 0:
+                    # Guard against a source running far above the target rate.
+                    time.sleep(wait)
+                    frame, new_seq = self.mailbox.peek()
+                seq = new_seq
+                with self.lock:
+                    key = (frame.shape[1], frame.shape[0], self.max_h, self.enc_fps,
+                           self.quality if self.codec == "jpeg" else 0)
+                    if not self.acks:
+                        self.rate = self.bitrate
+                next_ok = time.perf_counter() + 0.6 / max(1, self.enc_fps)
+                if enc is None or key != enc_key:
+                    if enc is not None:
+                        enc.close()
+                    enc = self._make_encoder(frame.shape[1], frame.shape[0])
+                    enc_key = key
+                    cfg = {"codec": enc.codec, "encoder": enc.name, "width": enc.size[0],
+                           "height": enc.size[1], "fps": self.enc_fps, "flow": self.acks}
+                    send_packet(self.sock, PacketType.CONFIG, json.dumps(cfg).encode())
+                    log.info("video: %s %dx%d via %s", enc.codec, enc.size[0], enc.size[1], enc.name)
+                elif isinstance(enc, H264Encoder) and not self.acks and enc.bitrate != self.bitrate:
+                    enc.set_bitrate(self.bitrate)
+                if self.keyframe.is_set():
+                    self.keyframe.clear()
+                    enc.request_keyframe()
+                t0 = time.perf_counter()
+                ptype = PacketType.H264 if enc.codec == "h264" else PacketType.JPEG
+                for pkt in enc.encode(frame):
+                    send_packet(self.sock, ptype, pkt)
+                    if ptype == PacketType.H264:
+                        self._sent(len(pkt))
+                send_time = time.perf_counter() - t0
+                # JPEG has no rate control: back quality off when the link can't keep up.
+                if isinstance(enc, JpegEncoder):
+                    if send_time > 1.5 / self.fps:
+                        slow_sends += 1
+                        if slow_sends > 3:
+                            enc.quality = max(40, enc.quality - 10)
+                            slow_sends = 0
+                    elif enc.quality < self.quality:
+                        enc.quality += 1
+        finally:
+            if enc is not None:
+                enc.close()

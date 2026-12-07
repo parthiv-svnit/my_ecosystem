@@ -1,0 +1,10 @@
+# PC engine (screen capture / encode / input / viewer), started by the Ecosystem app.
+numpy
+av                  # FFmpeg: NVENC / AMF / QSV / x264 H.264 encoding and decoding
+windows-capture     # Windows Graphics Capture (fast, works on hybrid-GPU laptops)
+mss                 # fallback capture
+dxcam               # DXGI capture where supported
+pillow              # JPEG / cursor PNG
+pysdl2              # viewer windows
+pysdl2-dll
+psutil
