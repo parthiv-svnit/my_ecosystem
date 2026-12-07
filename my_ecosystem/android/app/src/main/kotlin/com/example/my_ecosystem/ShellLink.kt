@@ -147,7 +147,11 @@ object SessionLocks {
         try {
             val pm = ctx.getSystemService(PowerManager::class.java)
             @Suppress("DEPRECATION")
-            wake = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE, "ecosystem:viewed")
+            // ACQUIRE_CAUSES_WAKEUP: a phone asleep in a pocket lights up for the viewer
+            wake = pm.newWakeLock(
+                PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                "ecosystem:viewed",
+            )
                 .apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
         } catch (_: Exception) {
         }

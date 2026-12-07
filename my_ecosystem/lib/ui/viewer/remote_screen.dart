@@ -160,6 +160,7 @@ class _RemoteScreenState extends State<RemoteScreen>
       _route = ctl.info['route'] as String? ?? '';
       _screenW = (ctl.info['screen_w'] as num?)?.toInt() ?? _screenW;
       _screenH = (ctl.info['screen_h'] as num?)?.toInt() ?? _screenH;
+      _noteInput(ctl.info['input']);
       _subs.add(lines(ctl.stream).listen(_onControlLine,
           onDone: () => _lost('Connection closed'), onError: (Object e) => _lost('Connection lost')));
       if (pcHost) {
@@ -277,8 +278,20 @@ class _RemoteScreenState extends State<RemoteScreen>
         final j = jsonDecode(line.substring(5)) as Map<String, dynamic>;
         _screenW = (j['screen_w'] as num?)?.toInt() ?? _screenW;
         _screenH = (j['screen_h'] as num?)?.toInt() ?? _screenH;
+        _noteInput(j['input']);
       } catch (_) {}
     }
+  }
+
+  /// Says why touches won't reach the other phone (control off / no input permission).
+  void _noteInput(Object? mode) {
+    final name = widget.peer.name;
+    final msg = switch (mode) {
+      'off' => 'Control is turned off on $name',
+      'none' => 'Touches can’t reach $name: turn on Accessibility → Ecosystem there, or plug it into your PC once',
+      _ => null,
+    };
+    if (msg != null && mounted) _snack(msg);
   }
 
   /// Phone clipboard -> device (so Ctrl+V there pastes what you copied here).

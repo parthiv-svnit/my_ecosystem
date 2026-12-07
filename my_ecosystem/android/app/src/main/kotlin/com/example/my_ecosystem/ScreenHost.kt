@@ -208,7 +208,23 @@ object ScreenHost {
     private fun control(sock: Socket, input: InputStream, out: OutputStream, hello: JSONObject) {
         val allowInput = hello.optBoolean("allow_input", true)
         val direct = if (allowInput) ShellLink.open(app, "control", hello) else null
-        writeLine(out, if (direct != null) direct.second else "OK " + info("control"))
+        // Tell the viewer how input works here, so "touches do nothing" always has a reason on screen.
+        fun inputMode() = when {
+            !allowInput -> "off"
+            InputService.instance != null -> "accessibility"
+            else -> "none"
+        }
+        val ok = if (direct != null) {
+            try {
+                "OK " + JSONObject(direct.second.substringAfter(' ', "{}")).put("input", "direct")
+            } catch (_: Exception) {
+                direct.second
+            }
+        } else {
+            "OK " + info("control").put("input", inputMode())
+        }
+        writeLine(out, ok)
+        var reported = if (direct != null) "direct" else inputMode()
         val helperOut = direct?.first?.getOutputStream()
         val useHelper = java.util.concurrent.atomic.AtomicBoolean(direct != null)
         val closeAll = {
@@ -222,7 +238,12 @@ object ScreenHost {
                     val hin = direct.first.getInputStream()
                     while (true) {
                         val l = VideoStream.readLine(hin)
-                        if (l.startsWith("ERR inject_denied")) useHelper.set(false) else writeLine(out, l)
+                        if (l.startsWith("ERR inject_denied")) {
+                            useHelper.set(false)
+                            writeLine(out, "INFO " + JSONObject().put("input", inputMode()))
+                        } else {
+                            writeLine(out, l)
+                        }
                     }
                 } catch (_: Exception) {
                 }
@@ -248,7 +269,14 @@ object ScreenHost {
                             sendTo(helperOut, line)
                         }
                     }
-                    else -> local.handle(line)
+                    else -> {
+                        val now = inputMode()
+                        if (now != reported) {
+                            reported = now
+                            writeLine(out, "INFO " + JSONObject().put("input", now))
+                        }
+                        local.handle(line)
+                    }
                 }
             }
         } catch (_: Exception) {

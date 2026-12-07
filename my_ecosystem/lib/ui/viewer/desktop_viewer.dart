@@ -267,11 +267,23 @@ class ScreenSession extends ChangeNotifier {
   String? error;
   bool direct = false;
   bool screenDark = false;
+
+  /// How the device injects input: direct | accessibility | none | off (null = a PC).
+  String? input;
   String route = '';
   String decoder = '';
   double fps = 0, kbps = 0;
   int rttMs = -1, videoRttMs = -1, bitrateKbps = 0, skipped = 0;
   bool _gotVideo = false;
+
+  /// Why input won't work right now, or null.
+  String? get inputProblem => switch (input) {
+        'off' => 'Control is turned off on ${peer.name} (Settings → “Let paired devices control this device”).',
+        'none' =>
+          'Touch and keys can’t reach ${peer.name}: plug it into this PC once (USB debugging on) for direct access, '
+              'or turn on Accessibility → Ecosystem on the phone.',
+        _ => null,
+      };
 
   String get statsLine {
     if (status != null || error != null) return '';
@@ -309,6 +321,7 @@ class ScreenSession extends ChangeNotifier {
       _ctl = ctl;
       route = ctl.info['route'] as String? ?? '';
       direct = ctl.info['direct'] == true;
+      input = ctl.info['input'] as String?;
       _subs.add(lines(ctl.stream).listen(_onControlLine,
           onDone: () => _lost('Connection closed'), onError: (Object _) => _lost('Connection lost')));
       if (!phone) {
@@ -396,6 +409,14 @@ class ScreenSession extends ChangeNotifier {
   void send(String line) => _ctl?.send(line);
 
   void _onControlLine(String line) {
+    if (line.startsWith('INFO ')) {
+      try {
+        final j = decodeJsonObject(line.substring(5));
+        if (j['input'] is String) input = j['input'] as String;
+        _notify();
+      } catch (_) {}
+      return;
+    }
     if (line.startsWith('PONG:')) {
       final t = int.tryParse(line.substring(5));
       if (t != null) rttMs = ((_clock.elapsedMicroseconds - t) / 1000).round();
@@ -803,7 +824,7 @@ class _SessionViewState extends State<SessionView> {
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: s,
-      builder: (context, _) => Row(children: [
+      builder: (context, _) => Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Expanded(child: _videoArea()),
         if (s.phone && !widget.compact) _phoneBar(),
       ]),
@@ -871,6 +892,30 @@ class _SessionViewState extends State<SessionView> {
                     child: Texture(textureId: s.textureId!, filterQuality: FilterQuality.medium),
                   ),
                 if (s.status != null || s.error != null) Positioned.fill(child: _overlay()),
+                if (s.inputProblem != null && s.error == null)
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    top: 10,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 640),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xE6352A12),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.amber.withValues(alpha: 0.6)),
+                          ),
+                          child: Row(children: [
+                            const Icon(Icons.touch_app_outlined, color: Colors.amber, size: 20),
+                            const SizedBox(width: 10),
+                            Expanded(child: Text(s.inputProblem!, style: const TextStyle(fontSize: 13))),
+                          ]),
+                        ),
+                      ),
+                    ),
+                  ),
                 if (_drag)
                   Positioned.fill(
                     child: IgnorePointer(
@@ -926,10 +971,13 @@ class _SessionViewState extends State<SessionView> {
           onPressed: onTap,
         );
     return Container(
-      width: 50,
-      color: const Color(0xFF15161B),
+      width: 52,
+      decoration: const BoxDecoration(
+        color: Color(0xFF15161B),
+        border: Border(left: BorderSide(color: Color(0xFF23252E))),
+      ),
       child: SingleChildScrollView(
-        child: Column(children: [
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
           const SizedBox(height: 6),
           b(Icons.arrow_back, 'Back (right click / Esc)', () => s.action('back')),
           b(Icons.circle_outlined, 'Home (middle click)', () => s.action('home')),
