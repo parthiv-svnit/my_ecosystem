@@ -58,6 +58,7 @@ class _RemoteScreenState extends State<RemoteScreen>
   final ValueNotifier<ui.Image?> _jpegImage = ValueNotifier(null);
   bool _decoding = false;
   Uint8List? _pendingJpeg;
+  int _jpegReceived = 0; // acknowledged to the host: it keeps only what the link carries in flight
   Size _videoSize = const Size(1920, 1080);
   bool _gotVideo = false;
   String? _videoNote; // e.g. waiting for consent on the phone
@@ -211,7 +212,10 @@ class _RemoteScreenState extends State<RemoteScreen>
         });
       }
     } else {
-      final ch = await ViewerChannel.open(_target, Ch.video, {...opts, 'codec': 'jpeg'});
+      // 'ack_jpeg': this viewer acknowledges JPEG frames as well, so the host can keep
+      // them from piling up on a slow link (older viewers only acknowledged H.264).
+      final ch = await ViewerChannel.open(_target, Ch.video, {...opts, 'codec': 'jpeg', 'ack_jpeg': true});
+      _jpegReceived = 0;
       _jpeg = ch;
       _applyVideoInfo(ch.info);
       final parser = PacketParser(_onJpegPacket);
@@ -334,6 +338,8 @@ class _RemoteScreenState extends State<RemoteScreen>
       _baseMs = (stats['base_ms'] as num?)?.toInt() ?? -1;
       _rateKbps = (stats['bitrate_kbps'] as num?)?.toInt() ?? 0;
       _skipped = (stats['skipped'] as num?)?.toInt() ?? 0;
+      final picture = stats['picture']; // JPEG: the size and quality the link allows right now
+      if (picture is String) _encoder = 'jpeg $picture';
       if (s.showStats && mounted) setState(() {});
       return;
     }
@@ -389,6 +395,7 @@ class _RemoteScreenState extends State<RemoteScreen>
       return;
     }
     if (type != PacketType.jpeg) return;
+    _jpeg?.send('ACK ${++_jpegReceived}'); // on arrival: the host measures the link, not our decoder
     _jpegFrames++;
     _jpegBytes += payload.length;
     if (_decoding) {

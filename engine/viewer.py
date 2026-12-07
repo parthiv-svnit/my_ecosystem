@@ -215,7 +215,7 @@ class Viewer:
             try:
                 self.status = f"Connecting to {self.name}…" if attempts == 0 else "Reconnecting…"
                 self.mgr.wake()
-                s = self._open("video", {**self.settings, "ack": True})
+                s = self._open("video", {**self.settings, "ack": True, "ack_jpeg": True})
                 self.vid_sock = s
                 attempts = 0
                 dec = H264Decoder()
@@ -254,6 +254,11 @@ class Viewer:
                             self.status = None
                     elif ptype == PacketType.JPEG:
                         from PIL import Image
+                        frames += 1
+                        try:
+                            s.sendall(b"ACK %d\n" % frames)
+                        except OSError:
+                            pass
                         img = Image.open(io.BytesIO(payload)).convert("RGB")
                         self._set_frame(("rgb", img.width, img.height, img.tobytes()))
                         self.status = None

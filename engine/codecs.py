@@ -175,13 +175,17 @@ class H264Encoder:
 
 
 class JpegEncoder:
+    """Every frame is a whole picture, so its size is what a slow link has to
+    carry for each update: the host picks `scale` (of `size`) and `quality`
+    per frame to fit the link. Viewers stretch each picture over the screen."""
+
     codec = "jpeg"
     name = "jpeg"
 
     def __init__(self, src_w: int, src_h: int, w: int, h: int, quality: int = 80):
         self.size = (w, h)
         self.quality = quality
-        self._scale = (src_w, src_h) != (w, h)
+        self.scale = 1.0
 
     def request_keyframe(self):
         pass
@@ -190,8 +194,11 @@ class JpegEncoder:
         from PIL import Image
         h, w = bgra.shape[:2]
         img = Image.frombuffer("RGB", (w, h), np.ascontiguousarray(bgra), "raw", "BGRX", 0, 1)
-        if self._scale:
-            img = img.resize(self.size, Image.BILINEAR)
+        size = (max(2, round(self.size[0] * self.scale)), max(2, round(self.size[1] * self.scale)))
+        if size == (w // 2, h // 2):
+            img = img.reduce(2)  # ~3 ms; a filtered resize costs 10-30 ms at 1080p
+        elif size != (w, h):
+            img = img.resize(size, Image.BOX)
         out = io.BytesIO()
         img.save(out, format="JPEG", quality=int(self.quality))
         return [out.getvalue()]

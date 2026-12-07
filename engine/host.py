@@ -466,6 +466,21 @@ def stats_log() -> logging.Logger:
     return _stats_log
 
 
+# JPEG (compatibility mode) sends every frame as a whole picture, so on a slow
+# link a frame's size is its delay. Frames are sized to cross the link in about
+# JPEG_FRAME_S by walking down this ladder of (scale, quality); level 0 uses the
+# viewer's quality. JPEG_RATIO is each level's size relative to level 0
+# (measured on a desktop picture; the host learns the real level-0 size as it goes).
+# A picture that stops changing is sent once more, sharper, while the link is
+# idle: up to JPEG_STILL_S worth of link time.
+JPEG_LEVELS = ((1.0, 80), (1.0, 60), (0.75, 70), (0.75, 50), (0.5, 70), (0.5, 50), (0.375, 60), (0.375, 40),
+               (0.25, 50))
+JPEG_RATIO = (1.0, 0.71, 0.53, 0.41, 0.255, 0.195, 0.137, 0.108, 0.056)
+JPEG_FRAME_S = 0.1
+JPEG_STILL_S = 0.3
+JPEG_UP = 0.85  # step to a sharper level once its frames fit in this share of JPEG_FRAME_S
+
+
 class VideoSession:
     """One viewer's stream.
 
@@ -486,6 +501,10 @@ class VideoSession:
     (a stream stuck many seconds behind). So every few seconds the stream
     drains - waits until everything sent is acknowledged - and the next frame
     measures the real round trip.
+
+    JPEG viewers acknowledge frames too when they say so (`ack_jpeg`; older
+    ones don't, and would otherwise stall the stream). A JPEG frame is a whole
+    picture, so its size is sized to the link as well (see JPEG_LEVELS).
     """
 
     MAX_FPS = 240
@@ -511,15 +530,18 @@ class VideoSession:
         self.codec = codec
         self._apply(req)
         self.enc_fps = self.fps
-        self.acks = bool(req.get("ack"))
+        self.acks = bool(req.get("ack")) and (codec == "h264" or bool(req.get("ack_jpeg")))
         self.name = "video[%s]" % req.get("peer", "local")
-        self.req = {k: req.get(k) for k in ("codec", "fps", "bitrate_mbps", "start_mbps", "max_height", "ack")}
+        self.req = {k: req.get(k) for k in ("codec", "fps", "bitrate_mbps", "start_mbps", "max_height", "ack",
+                                            "ack_jpeg")}
         # flow control state
         self.fc = threading.Condition()
         self.sent = 0
         self.acked = 0
         self.send_times: dict[int, float] = {}
         self.send_sizes: dict[int, int] = {}
+        self.send_full: dict[int, bool] = {}  # sent the moment the link had room (it was the limit)
+        self.link_limited = False  # the frame being prepared waited for the link
         now = time.perf_counter()
         self.rtt_min = [float("inf")] * 3  # current + two previous RTT_BUCKETs
         self.rtt_bucket = now
@@ -529,6 +551,8 @@ class VideoSession:
         self.ack_log: collections.deque = collections.deque()  # (time, acked_bytes)
         self.bw_max = [0.0] * 5  # bytes/s per BW_BUCKET
         self.bw_bucket = now
+        self.link_measured = False  # link_now holds a sample taken while the link set the pace
+        self.link_now = 0.0  # recent delivery rate, bytes/s: follows a slower link within a second
         self.stall_resets = 0
         self.probe_at = time.perf_counter() + 1.0  # first drain soon: the start-up burst skews samples
         self.probing_since = 0.0
@@ -541,6 +565,12 @@ class VideoSession:
         self.win_frames = 0
         self.win_skipped = 0.0
         self.calm = 0
+        # JPEG frame sizing (see JPEG_LEVELS)
+        self.jpeg_level: int | None = None  # level for changing pictures
+        self.jpeg_k = 0.0                   # level-0 frame size of the current content, bytes
+        self.jpeg_up_at = 0.0               # no step to a sharper level before this
+        self.jpeg_frame = None              # the last picture sent...
+        self.jpeg_frame_level = 0           # ...and the level it was sent at
 
     def _apply(self, opts: dict):
         self.fps = int(min(self.MAX_FPS, max(5, int(opts.get("fps", getattr(self, "fps", 60))))))
@@ -604,9 +634,11 @@ class VideoSession:
                 return
             self.last_ack_at = now
             got = 0
+            full = False
             for k in range(self.acked + 1, n + 1):
                 got += self.send_sizes.pop(k, 0)
                 t = self.send_times.pop(k, None)
+                full = self.send_full.pop(k, False)
                 if k == n and t is not None:
                     rtt = now - t
                     self.last_rtt = rtt
@@ -618,11 +650,17 @@ class VideoSession:
             self.win_bytes += got
             self.inflight_bytes = max(0, self.inflight_bytes - got)
             self.acked_bytes += got
-            self._sample_link(now)
+            self._sample_link(now, full)
             self.fc.notify_all()
 
-    def _sample_link(self, now: float):
-        """Delivery rate over about one round trip; its recent maximum is what the link carries."""
+    def _sample_link(self, now: float, full: bool):
+        """Delivery rate over about one round trip; its recent maximum is what the link carries.
+
+        JPEG frames are sized by `link_now` instead: it follows a link that slows down
+        within a second (a 10 s maximum would keep frames too big for that long), and
+        learns only from `full` frames - sent while the link set the pace. Frames from a
+        pipe with room to spare (typing, a still screen) arrive as fast as they're made:
+        they may raise it, never wear it down."""
         log = self.ack_log
         log.append((now, self.acked_bytes))
         span = max(0.05, self._base_rtt())
@@ -630,10 +668,16 @@ class VideoSession:
             log.popleft()
         t0, b0 = log[0]
         if now - t0 >= span / 2 and self.acked_bytes > b0:
+            rate = (self.acked_bytes - b0) / (now - t0)
             if now - self.bw_bucket > self.BW_BUCKET:
                 self.bw_max = [0.0] + self.bw_max[:-1]
                 self.bw_bucket = now
-            self.bw_max[0] = max(self.bw_max[0], (self.acked_bytes - b0) / (now - t0))
+            self.bw_max[0] = max(self.bw_max[0], rate)
+            if full:
+                self.link_now = 0.6 * self.link_now + 0.4 * rate if self.link_measured else max(self.link_now, rate)
+                self.link_measured = True
+            else:
+                self.link_now = max(self.link_now, rate)
 
     def _base_rtt(self) -> float:
         m = min(self.rtt_min)
@@ -643,8 +687,10 @@ class VideoSession:
         return min(self.MAX_DELAY, self._base_rtt() + max(0.03, 2.0 / max(1, self.enc_fps)))
 
     def _link_bytes(self) -> float:
-        """Bytes the link delivers within one budget (0 = not measured yet)."""
-        return max(self.bw_max) * self._budget() * 1.25
+        """Bytes the link delivers within one budget (0 = not measured yet). A few big
+        JPEG frames would fill a 10 s maximum on their own, so they go by the recent rate."""
+        rate = self._link_rate() if self.codec == "jpeg" else max(self.bw_max)
+        return rate * self._budget() * 1.25
 
     def _congested(self, now: float) -> bool:
         inflight = self.sent - self.acked
@@ -658,19 +704,20 @@ class VideoSession:
         if inflight <= 0:
             if now >= self.probe_at:
                 self.probe_at = now + self.PROBE_EVERY  # already drained: this frame measures the link
+            self.link_limited = False  # into an empty pipe: its delivery says nothing about the link
             return False
         if sampled and now >= self.probe_at:
             self.probing_since = now
             return True
-        if inflight >= 120:
-            return True
         if not sampled:
             return inflight >= 3  # no round-trip sample yet: just cap what's in flight
         oldest = self.send_times.get(self.acked + 1)
-        if oldest is not None and now - oldest > self._budget():
-            return True
         cap = self._link_bytes()
-        return cap > 0 and self.inflight_bytes > cap
+        if inflight >= 120 or (oldest is not None and now - oldest > self._budget()) or (
+                cap > 0 and self.inflight_bytes > cap):
+            self.link_limited = True  # the link, not the source, sets the pace (see _sample_link)
+            return True
+        return False
 
     def _wait_for_link(self) -> float:
         """Blocks while the link is behind; returns the time spent waiting."""
@@ -678,6 +725,7 @@ class VideoSession:
             return 0.0
         t0 = time.perf_counter()
         with self.fc:
+            self.link_limited = False
             while self.running.is_set() and self._congested(time.perf_counter()):
                 self.fc.wait(0.005)
                 now = time.perf_counter()
@@ -690,6 +738,7 @@ class VideoSession:
                     self.acked = self.sent
                     self.send_times.clear()
                     self.send_sizes.clear()
+                    self.send_full.clear()
                     self.inflight_bytes = 0
                     self.probing_since = 0.0
                     self.last_ack_at = now
@@ -698,13 +747,16 @@ class VideoSession:
                     break
         return time.perf_counter() - t0
 
-    def _sent(self, size: int):
+    def _sent(self, size: int, full: bool = False):
         with self.fc:
+            self.win_frames += 1
+            if not self.acks:
+                return  # nothing will be acknowledged: keep no books
             self.sent += 1
             self.send_times[self.sent] = time.perf_counter()
             self.send_sizes[self.sent] = size
+            self.send_full[self.sent] = full
             self.inflight_bytes += size
-            self.win_frames += 1
 
     def _adapt(self, enc) -> None:
         """Once a second: fit the bitrate to the link and report stats."""
@@ -717,30 +769,78 @@ class VideoSession:
             goodput = self.win_bytes * 8 / span
             frames = self.win_frames
             self.win_start, self.win_bytes, self.win_frames, self.win_skipped = now, 0, 0, 0.0
+        jpeg = isinstance(enc, JpegEncoder)
         new = self.rate
-        if self.acks and frac > 0.04:
+        if not self.acks:
+            new = self.bitrate
+        elif jpeg:
+            pass  # no bitrate to set: JPEG frames are sized to the link instead (_jpeg_level)
+        elif frac > 0.04:
             self.calm = 0
             new = max(self.MIN_BITRATE, max(self.rate / 2, min(self.rate * 0.8, goodput * 0.9)))
-        elif self.acks:
+        else:
             self.calm += 1
             if self.calm >= 2 and self.rate < self.bitrate:
                 new = min(self.bitrate, self.rate * 1.15 + 3e5)
-        else:
-            new = self.bitrate
         if abs(new - self.rate) > self.rate / 25:
             self.rate = new
             if isinstance(enc, H264Encoder):
                 enc.set_bitrate(new)
+        rate = self._link_rate() * 8 if jpeg and self.acks else self.rate
         stats = {"rtt_ms": round(self.last_rtt * 1000) if self.last_rtt else -1,
-                 "base_ms": round(self._base_rtt() * 1000), "bitrate_kbps": round(self.rate / 1000),
+                 "base_ms": round(self._base_rtt() * 1000), "bitrate_kbps": round(rate / 1000),
                  "fps": frames, "skipped": round(frac * 100)}
+        if jpeg:
+            stats["picture"] = self._jpeg_describe(enc, self.jpeg_frame_level)
         send_packet(self.sock, PacketType.CONFIG, json.dumps({"stats": stats}).encode())
         if self.acks:
             stats_log().info("%s rtt=%dms base=%dms budget=%dms inflight=%d frames/%dKB link=%dkbps "
-                             "rate=%dkbps fps=%d skipped=%d%% resets=%d", self.name, stats["rtt_ms"],
+                             "rate=%dkbps fps=%d skipped=%d%% resets=%d%s", self.name, stats["rtt_ms"],
                              stats["base_ms"], round(self._budget() * 1000), self.sent - self.acked,
                              self.inflight_bytes // 1024, round(max(self.bw_max) * 8 / 1000),
-                             stats["bitrate_kbps"], frames, stats["skipped"], self.stall_resets)
+                             stats["bitrate_kbps"], frames, stats["skipped"], self.stall_resets,
+                             " jpeg=" + stats["picture"] if jpeg else "")
+
+    # ---------------------------------------------------------------- JPEG --
+
+    def _link_rate(self) -> float:
+        """What the link carries now, bytes/s. Until the link has held a frame back, samples
+        only show how fast frames were made: then at least the rate the viewer asked to start at."""
+        return self.link_now if self.link_measured else max(self.link_now, self.rate / 8)
+
+    def _jpeg_fit(self, seconds: float) -> int:
+        """The sharpest JPEG level whose frames cross the link in about `seconds`."""
+        room = self._link_rate() * seconds
+        for i, r in enumerate(JPEG_RATIO):
+            if self.jpeg_k * r <= room:
+                return i
+        return len(JPEG_RATIO) - 1
+
+    def _jpeg_level(self, now: float) -> int:
+        """Level for a new picture: down at once when frames outgrow the link, back up a
+        step at a time while there's room to spare."""
+        if not self.acks:
+            return 0  # no acknowledgements, so nothing is known about the link
+        fit = self._jpeg_fit(JPEG_FRAME_S)
+        roomy = self._jpeg_fit(JPEG_FRAME_S * JPEG_UP)
+        level = self.jpeg_level
+        if level is None or level < fit:
+            level = fit
+        elif level > roomy and now >= self.jpeg_up_at:
+            level -= 1
+            self.jpeg_up_at = now + 0.25
+        self.jpeg_level = level
+        return level
+
+    def _jpeg_set(self, enc: JpegEncoder, level: int):
+        scale, quality = JPEG_LEVELS[level]
+        enc.scale = scale
+        enc.quality = self.quality if level == 0 else min(quality, self.quality)
+
+    def _jpeg_describe(self, enc: JpegEncoder, level: int) -> str:
+        scale, quality = JPEG_LEVELS[level]
+        q = self.quality if level == 0 else min(quality, self.quality)
+        return "%dx%d q%d" % (round(enc.size[0] * scale), round(enc.size[1] * scale), q)
 
     # ------------------------------------------------------------ capture --
 
@@ -801,20 +901,36 @@ class VideoSession:
             return H264Encoder(src_w, src_h, w, h, self.enc_fps, self.rate)
         return JpegEncoder(src_w, src_h, w, h, self.quality)
 
+    def _jpeg_pick(self, frame, now: float) -> int | None:
+        """JPEG level for this picture, or None when it isn't worth sending."""
+        if frame is not self.jpeg_frame or self.keyframe.is_set():
+            return self._jpeg_level(now)
+        # The same picture again (the capture re-offers a still screen): only worth
+        # sending sharper than last time, and only while nothing else is on its way.
+        level = self._jpeg_fit(JPEG_STILL_S) if self.acks else 0
+        with self.fc:
+            busy = self.sent > self.acked
+        return level if level < self.jpeg_frame_level and not busy else None
+
     def _encode_loop(self):
         enc = None
         enc_key = None
         seq = 0
-        slow_sends = 0
         next_ok = 0.0
         try:
             while self.running.is_set():
+                ready = self.mailbox.peek()[1] != seq  # a new picture was waiting already
                 frame, new_seq = self.mailbox.take(seq, timeout=0.25)
                 if enc is not None:
                     self._adapt(enc)
                 if frame is None or new_seq == seq:
                     continue
                 waited = self._wait_for_link()
+                with self.fc:
+                    # Held back by the link, or made as fast as possible and queued behind
+                    # frames still on their way: either way the link sets the pace, and this
+                    # frame's delivery shows what it carries (see _sample_link).
+                    full = self.link_limited or (ready and self.sent > self.acked)
                 if waited:
                     with self.fc:
                         self.win_skipped += waited
@@ -830,7 +946,6 @@ class VideoSession:
                            self.quality if self.codec == "jpeg" else 0)
                     if not self.acks:
                         self.rate = self.bitrate
-                next_ok = time.perf_counter() + 0.6 / max(1, self.enc_fps)
                 if enc is None or key != enc_key:
                     if enc is not None:
                         enc.close()
@@ -840,27 +955,29 @@ class VideoSession:
                            "height": enc.size[1], "fps": self.enc_fps, "flow": self.acks}
                     send_packet(self.sock, PacketType.CONFIG, json.dumps(cfg).encode())
                     log.info("video: %s %dx%d via %s", enc.codec, enc.size[0], enc.size[1], enc.name)
+                    if isinstance(enc, JpegEncoder):
+                        self.jpeg_k = 0.1 * enc.size[0] * enc.size[1]  # a busy desktop, until measured
                 elif isinstance(enc, H264Encoder) and not self.acks and enc.bitrate != self.bitrate:
                     enc.set_bitrate(self.bitrate)
+                level = 0
+                if isinstance(enc, JpegEncoder):
+                    picked = self._jpeg_pick(frame, time.perf_counter())
+                    if picked is None:
+                        continue
+                    level = picked
+                    self._jpeg_set(enc, level)
+                next_ok = time.perf_counter() + 0.6 / max(1, self.enc_fps)
                 if self.keyframe.is_set():
                     self.keyframe.clear()
                     enc.request_keyframe()
-                t0 = time.perf_counter()
                 ptype = PacketType.H264 if enc.codec == "h264" else PacketType.JPEG
                 for pkt in enc.encode(frame):
                     send_packet(self.sock, ptype, pkt)
-                    if ptype == PacketType.H264:
-                        self._sent(len(pkt))
-                send_time = time.perf_counter() - t0
-                # JPEG has no rate control: back quality off when the link can't keep up.
-                if isinstance(enc, JpegEncoder):
-                    if send_time > 1.5 / self.fps:
-                        slow_sends += 1
-                        if slow_sends > 3:
-                            enc.quality = max(40, enc.quality - 10)
-                            slow_sends = 0
-                    elif enc.quality < self.quality:
-                        enc.quality += 1
+                    self._sent(len(pkt), full)
+                    if ptype == PacketType.JPEG:
+                        # learn how big this content is at level 0 (frames vary with what's on screen)
+                        self.jpeg_k = 0.5 * self.jpeg_k + 0.5 * len(pkt) / JPEG_RATIO[level]
+                        self.jpeg_frame, self.jpeg_frame_level = frame, level
         finally:
             if enc is not None:
                 enc.close()
