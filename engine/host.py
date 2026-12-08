@@ -206,6 +206,9 @@ class CommandHandler:
         self._clip_sync = bool(req.get("clip", False))
         self._last_clip_set = None
         self._alive = True
+        # A one-off line from a paired device's card (its clipboard): no input, as the node
+        # doesn't show it as a session. Other sessions follow allow_control.
+        self._input = not req.get("quick")
 
     def _reply(self, text: str):
         with self._send_lock:
@@ -267,7 +270,7 @@ class CommandHandler:
     def handle(self, line: str):
         action, _, val = line.partition(":")
         action = action.upper()
-        allowed = self.server.allow_control
+        allowed = self.server.allow_control and self._input
         if action == "PING":
             self._reply("PONG:" + val)
         elif action == "CLIP":

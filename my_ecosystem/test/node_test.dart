@@ -215,4 +215,44 @@ void main() {
     c2.destroy();
     await engine.close();
   });
+
+  test('a quick control line (ring, clipboard) gets no input and is no session to show', () async {
+    final engine = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final hellos = <Map<String, dynamic>>[];
+    engine.listen((s) async {
+      final c = Conn(s);
+      hellos.add(decodeJsonObject((await c.readLine()).substring(6)));
+      c.writeLine('OK {"ch":"control"}');
+      await for (final d in c.takeRest()) {
+        s.add(d);
+      }
+    });
+    await pc.node.handle('engine', {'port': engine.port, 'token': 'tok'});
+
+    Future<Conn> open(bool quick) async {
+      final c = Conn(await Socket.connect('127.0.0.1', phone.node.proxyPort));
+      c.writeLine('HELLO ${jsonEncode({
+            'token': phone.node.proxyToken,
+            'device': pc.node.me.id,
+            'ch': Ch.control,
+            if (quick) 'quick': true,
+          })}');
+      expect(await c.readLine(timeout: const Duration(seconds: 5)), startsWith('OK'));
+      c.writeLine('PING:1'); // answered once the channel is piped through
+      expect(await c.readLine(timeout: const Duration(seconds: 5)), 'PING:1');
+      return c;
+    }
+
+    final before = pc.node.sessions.length; // the fake engines here never hang up
+    final quick = await open(true);
+    expect(hellos.last['allow_input'], isFalse);
+    expect(pc.node.sessions, hasLength(before));
+    quick.destroy();
+
+    final normal = await open(false);
+    expect(hellos.last['allow_input'], pc.node.settings.allowControl);
+    expect(pc.node.sessions, hasLength(before + 1));
+    normal.destroy();
+    await engine.close();
+  });
 }

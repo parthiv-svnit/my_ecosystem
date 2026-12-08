@@ -1,11 +1,17 @@
 package com.example.my_ecosystem
 
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Point
 import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -258,6 +264,8 @@ object ScreenHost {
                 when {
                     cmd == "PING" -> writeLine(out, "PONG:" + line.substringAfter(':', ""))
                     cmd == "CLIP" -> local.handle(line)
+                    // "find my phone" isn't control: it works with control turned off too
+                    cmd == "RING" -> ring(line.substringAfter(':', "").trim() != "off")
                     !allowInput -> {}
                     useHelper.get() && helperOut != null -> {
                         if (cmd == "TYPE" && !typeable(line.substringAfter(':', ""))) {
@@ -283,6 +291,75 @@ object ScreenHost {
         } finally {
             InputService.instance?.cancelTouch()
             closeAll()
+        }
+    }
+
+    // ================================================================= ring ==
+
+    private var ringtone: Ringtone? = null
+    private var alarmVolume = -1 // the user's alarm volume while we ring at full volume
+    private var ringStopper: BroadcastReceiver? = null
+
+    /**
+     * "Find my phone": the ringtone at full volume for 20 s, through the alarm stream so it
+     * sounds even on silent. The power button (the screen going on or off) or unlocking the
+     * phone stops it, and so does `RING:off`.
+     */
+    private fun ring(on: Boolean) {
+        main.post {
+            val audio = app.getSystemService(AudioManager::class.java)
+            try {
+                ringtone?.stop()
+            } catch (_: Exception) {
+            }
+            ringtone = null
+            ringStopper?.let {
+                try {
+                    app.unregisterReceiver(it)
+                } catch (_: Exception) {
+                }
+            }
+            ringStopper = null
+            if (alarmVolume >= 0) {
+                try {
+                    audio.setStreamVolume(AudioManager.STREAM_ALARM, alarmVolume, 0)
+                } catch (_: Exception) {
+                }
+                alarmVolume = -1
+            }
+            if (!on) return@post
+            try {
+                val uri = RingtoneManager.getActualDefaultRingtoneUri(app, RingtoneManager.TYPE_RINGTONE)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                val r = RingtoneManager.getRingtone(app, uri) ?: return@post
+                r.audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                if (Build.VERSION.SDK_INT >= 28) r.isLooping = true
+                alarmVolume = audio.getStreamVolume(AudioManager.STREAM_ALARM)
+                try {
+                    audio.setStreamVolume(AudioManager.STREAM_ALARM, audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+                } catch (_: Exception) {
+                }
+                r.play()
+                ringtone = r
+                val stopper = object : BroadcastReceiver() {
+                    override fun onReceive(c: Context, i: Intent) = ring(false)
+                }
+                val filter = IntentFilter(Intent.ACTION_USER_PRESENT).apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    app.registerReceiver(stopper, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    app.registerReceiver(stopper, filter)
+                }
+                ringStopper = stopper
+                main.postDelayed({ if (ringtone === r) ring(false) }, 20_000)
+            } catch (_: Exception) {
+            }
         }
     }
 

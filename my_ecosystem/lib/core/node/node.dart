@@ -399,6 +399,8 @@ class Node {
       c.writeLine('ERR no_engine');
       return c.close();
     }
+    // A one-off line from a device card (ring, clipboard): it gets no input, so it's no session to show.
+    final quick = hello['ch'] == Ch.control && hello['quick'] == true;
     Conn? up;
     try {
       final s = await Socket.connect(InternetAddress.loopbackIPv4, eng.port, timeout: const Duration(seconds: 3));
@@ -410,7 +412,7 @@ class Node {
             'token': eng.token,
             'peer': peer.name,
             'peer_id': peer.id,
-            'allow_input': settings.allowControl,
+            'allow_input': settings.allowControl && !quick,
           })}');
       final reply = await up.readLine(timeout: const Duration(seconds: 20));
       c.writeLine(reply);
@@ -423,6 +425,7 @@ class Node {
       c.writeLine('ERR no_engine');
       return c.close();
     }
+    if (quick) return pipeBoth(c, up);
     final sid = randomHex(4);
     sessions[sid] = {'peer': peer.id, 'peerName': peer.name, 'ch': hello['ch']};
     _stateChanged();
