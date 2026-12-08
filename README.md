@@ -110,6 +110,7 @@ The app has three pages, **Devices**, **Transfers** and **Settings**: in a side 
 - **Files** on a device card browses its storage: drives and folders, with a breadcrumb to jump back. Sort by name, newest or largest (in a wide window, click the **Name**, **Modified** or **Size** column), and filter the folder as you type (the search button, **Ctrl+F** on the PC). Tick files (or long-press) to download, rename or delete them; on the PC, **Delete**, **F2**, **Ctrl+A**, **Backspace** and **F5** work as in Explorer.
 - Send files into the folder you're looking at with **Send files here**, or by dropping them on the window (PC). The listing updates by itself when they've arrived.
 - **Transfers** shows speed and time left. A transfer that failed or was cancelled can be started again with ⟳ (**Try again**); finished downloads open their folder.
+- Pairing from the other device? The **Pair a device** page shows this device's own address to type there.
 
 ### On the PC: viewing phones and PCs
 
