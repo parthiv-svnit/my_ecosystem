@@ -175,6 +175,21 @@ void main() {
     expect(File('${back.path}/album/sub/small_3.txt').existsSync(), isTrue);
   }, timeout: const Timeout(Duration(minutes: 3)));
 
+  test('a transfer that fails keeps what it was asked for, to try it again', () async {
+    final peer = phone.node.store[pc.node.me.id]!;
+    final gone = '${pc.node.settings.receiveDir}${Platform.pathSeparator}deleted meanwhile';
+    final d = await phone.node.files.download(peer, [gone], '${tmp.path}/back2');
+    final res = await _waitTransfer(phone, d.id);
+    expect(res['state'], 'failed');
+    expect(res['error'], contains('Not found'));
+    expect(res['sources'], [gone]);
+
+    final others = phone.node.files.transfers.keys.where((k) => k != d.id).toList();
+    phone.node.files.clearFinished(id: d.id);
+    expect(phone.node.files.transfers.containsKey(d.id), isFalse);
+    expect(phone.node.files.transfers.keys, containsAll(others));
+  });
+
   test('screen channels go through the local proxy to the engine', () async {
     // A fake engine on the PC side: checks the token, echoes lines.
     final engine = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);

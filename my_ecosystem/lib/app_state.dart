@@ -561,6 +561,36 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Can [t] (a transfer that failed or was cancelled) be started again?
+  static bool canRetry(Map<String, dynamic> t) =>
+      (t['state'] == 'failed' || t['state'] == 'cancelled') &&
+      (t['direction'] == 'send' || t['direction'] == 'receive') &&
+      t['peer'] is String &&
+      (t['sources'] as List?)?.isNotEmpty == true;
+
+  final _retrying = <String>{}; // transfers being started again (a double click starts one)
+
+  /// Starts [t] again from the beginning; the new transfer takes its place in the list.
+  /// Throws a readable error when the device can't be reached.
+  Future<void> retryTransfer(Map<String, dynamic> t) async {
+    final id = t['id'] as String;
+    if (!canRetry(t) || !_retrying.add(id)) return;
+    try {
+      final peer = t['peer'] as String;
+      final sources = (t['sources'] as List).cast<String>();
+      if (t['direction'] == 'send') {
+        await sendFiles(peer, sources, dest: t['dest'] as String?);
+      } else {
+        await download(peer, sources, t['dest'] as String?);
+      }
+      await node.call('clearTransfers', {'id': id});
+      transfers.remove(id);
+      notifyListeners();
+    } finally {
+      _retrying.remove(id);
+    }
+  }
+
   /// Files to send that came from outside the app (share sheet, Explorer "Send to").
   void offerFiles(List<String> paths) {
     final files = paths.map((p) => p.trim()).where((p) => p.isNotEmpty && FileSystemEntity.typeSync(p) != FileSystemEntityType.notFound).toList();

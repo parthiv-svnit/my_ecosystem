@@ -172,7 +172,19 @@ class TransferTile extends StatelessWidget {
                 icon: const Icon(Icons.folder_open_outlined, size: 20),
                 onPressed: () => openLocal(t['dest'] as String, folder: true),
               )
-            : null;
+            : AppState.canRetry(t)
+                ? IconButton(
+                    tooltip: 'Try again',
+                    icon: const Icon(Icons.refresh_rounded, size: 20),
+                    onPressed: () async {
+                      try {
+                        await AppState.instance.retryTransfer(t);
+                      } catch (e) {
+                        if (context.mounted) showToast(context, e.toString().replaceFirst('Exception: ', ''));
+                      }
+                    },
+                  )
+                : null;
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: Space.lg, vertical: compact ? Space.sm : Space.md),
       child: Row(children: [

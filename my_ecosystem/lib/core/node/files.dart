@@ -409,6 +409,7 @@ class Transfer {
   final String peerId;
   final String peerName;
   final String direction; // 'send' | 'receive' (we pull) | 'incoming' (they push)
+  List<String> sources = const []; // what was asked for (local paths to send / remote ones to fetch): to try again
   int totalBytes;
   int totalFiles;
   String? dest;
@@ -442,6 +443,8 @@ class Transfer {
         'elapsed': clock.elapsedMilliseconds,
         'dest': dest,
         'saved': saved.length > 50 ? saved.sublist(saved.length - 50) : saved,
+        // only once it has stopped short: progress updates stay small
+        if ((state == 'failed' || state == 'cancelled') && sources.isNotEmpty) 'sources': sources,
       };
 }
 
@@ -866,7 +869,7 @@ class FileService {
       totalBytes: total,
       totalFiles: files.length,
       dest: dest,
-    );
+    )..sources = List.of(paths);
     transfers[t.id] = t;
     _progress(t, force: true);
     unawaited(_runSend(peer, t, files, dest));
@@ -981,7 +984,7 @@ class FileService {
       totalBytes: 0,
       totalFiles: 0,
       dest: localDir,
-    );
+    )..sources = List.of(paths);
     transfers[t.id] = t;
     _progress(t, force: true);
     unawaited(_runDownload(peer, t, paths, localDir));
@@ -1089,8 +1092,9 @@ class FileService {
     }
   }
 
-  void clearFinished() {
-    transfers.removeWhere((_, t) => t.state != 'running');
+  /// Forgets finished transfers: all of them, or just [id].
+  void clearFinished({String? id}) {
+    transfers.removeWhere((k, t) => t.state != 'running' && (id == null || k == id));
   }
 
   String _friendly(Object e) {

@@ -799,7 +799,7 @@ class Node {
         files.cancel(a['id'] as String);
         return null;
       case 'clearTransfers':
-        files.clearFinished();
+        files.clearFinished(id: a['id'] as String?);
         return null;
       case 'transfers':
         return [for (final t in files.transfers.values) t.toJson()];
