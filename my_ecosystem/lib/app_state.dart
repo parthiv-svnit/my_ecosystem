@@ -461,6 +461,9 @@ class AppState extends ChangeNotifier {
 
   // ------------------------------------------------------------- actions --
 
+  @visibleForTesting
+  set debugPrefs(SharedPreferences prefs) => _prefs = prefs;
+
   Future<void> saveUi() async {
     await _prefs.setString('ui_settings', jsonEncode(ui.toJson()));
     notifyListeners();
