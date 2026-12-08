@@ -470,12 +470,16 @@ def stats_log() -> logging.Logger:
 # link a frame's size is its delay. Frames are sized to cross the link in about
 # JPEG_FRAME_S by walking down this ladder of (scale, quality); level 0 uses the
 # viewer's quality. JPEG_RATIO is each level's size relative to level 0
-# (measured on a desktop picture; the host learns the real level-0 size as it goes).
+# (measured on desktop pictures; the host learns the real level-0 size as it goes).
 # A picture that stops changing is sent once more, sharper, while the link is
 # idle: up to JPEG_STILL_S worth of link time.
-JPEG_LEVELS = ((1.0, 80), (1.0, 60), (0.75, 70), (0.75, 50), (0.5, 70), (0.5, 50), (0.375, 60), (0.375, 40),
-               (0.25, 50))
-JPEG_RATIO = (1.0, 0.71, 0.53, 0.41, 0.255, 0.195, 0.137, 0.108, 0.056)
+# The ladder stays at full resolution down to low qualities: for the same bytes,
+# text stays far crisper than in a smaller picture stretched back up (e.g. 1.0/q25
+# ~31 dB against 27 dB for 0.75/q50 of the same size), and it encodes faster, as
+# there's nothing to resize. Only below that does it give up pixels.
+JPEG_LEVELS = ((1.0, 80), (1.0, 60), (1.0, 45), (1.0, 35), (1.0, 25), (1.0, 18), (1.0, 12), (0.6667, 30),
+               (0.5, 40), (0.5, 25), (0.375, 35), (0.25, 40))
+JPEG_RATIO = (1.0, 0.67, 0.56, 0.49, 0.40, 0.34, 0.29, 0.21, 0.153, 0.121, 0.088, 0.045)
 JPEG_FRAME_S = 0.1
 JPEG_STILL_S = 0.3
 JPEG_UP = 0.85  # step to a sharper level once its frames fit in this share of JPEG_FRAME_S
