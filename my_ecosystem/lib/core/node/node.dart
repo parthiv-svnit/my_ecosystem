@@ -134,6 +134,9 @@ class Node {
   final Map<String, _PendingPair> _pairRequests = {};
   Conn? _outgoingPair;
   final Map<String, Map<String, dynamic>> sessions = {}; // active screen sessions on this device
+
+  /// What paired devices may know about this one (a phone's battery), from the UI.
+  Map<String, dynamic> deviceStatus = {};
   Timer? _stateTimer;
   Timer? _saveTimer;
   int _proxyPort = 0;
@@ -165,6 +168,7 @@ class Node {
       lanes: () => routePolicy == NetRoute.remote ? 2 : settings.lanes,
       emit: emit,
       open: (peer, ch, opts) => openChannel(peer, ch, opts),
+      status: () => deviceStatus,
     );
 
     await _bindServer();
@@ -749,16 +753,26 @@ class Node {
       case 'probeAll':
         final only = NetRoute.values.where((r) => r.name == a['route']).firstOrNull;
         final out = <String, bool>{};
+        final status = <String, Map<String, dynamic>>{};
         await Future.wait(store.peers.values.map((p) async {
           try {
             final up = await openChannel(p, Ch.files, {}, only: only).timeout(const Duration(seconds: 6));
             up.conn.destroy();
             out[p.id] = true;
+            // what it says about itself in its greeting (newer versions): its battery
+            final info = up.info;
+            if (info['battery'] is num) status[p.id] = {'battery': info['battery'], 'charging': info['charging'] == true};
           } catch (_) {
             out[p.id] = false;
           }
         }));
-        return out;
+        return {'reach': out, 'status': status};
+      case 'deviceStatus':
+        deviceStatus = {
+          if (a['battery'] is num && (a['battery'] as num) >= 0) 'battery': (a['battery'] as num).toInt(),
+          if (a['charging'] is bool) 'charging': a['charging'],
+        };
+        return null;
       case 'probe':
         final p = store[a['id'] as String];
         if (p == null) return false;

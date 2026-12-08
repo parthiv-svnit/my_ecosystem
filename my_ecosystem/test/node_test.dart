@@ -255,4 +255,11 @@ void main() {
     normal.destroy();
     await engine.close();
   });
+
+  test('a reachability check brings back what the device says about itself (battery)', () async {
+    await phone.node.handle('deviceStatus', {'battery': 64, 'charging': true});
+    final r = await pc.node.handle('probeAll', {'route': 'wireless'}) as Map;
+    expect((r['reach'] as Map)[phone.node.me.id], isTrue);
+    expect((r['status'] as Map)[phone.node.me.id], {'battery': 64, 'charging': true});
+  });
 }

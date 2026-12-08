@@ -146,6 +146,19 @@ class AppState extends ChangeNotifier {
   final Set<String> selected = {};
   /// Result of the last reachability check on the selected route.
   final Map<String, bool> reach = {};
+
+  /// What paired devices said about themselves at that check: `battery` (percent), `charging`.
+  final Map<String, Map<String, dynamic>> peerStatus = {};
+  final Map<String, DateTime> _statusAt = {};
+
+  /// [id]'s battery charge and whether it's charging, if it told us in the last few minutes.
+  (int, bool)? battery(String id) {
+    final st = peerStatus[id], at = _statusAt[id];
+    final level = st?['battery'];
+    if (st == null || at == null || level is! num || level < 0) return null;
+    if (DateTime.now().difference(at) > const Duration(minutes: 3)) return null;
+    return (level.toInt(), st['charging'] == true);
+  }
   bool refreshing = false;
   late SharedPreferences _prefs;
   Timer? _hostPoll;
@@ -223,7 +236,12 @@ class AppState extends ChangeNotifier {
         if (gen == _refreshGen) {
           reach
             ..clear()
-            ..addAll(r.cast<String, bool>());
+            ..addAll((r['reach'] as Map).cast<String, bool>());
+          final now = DateTime.now();
+          (r['status'] as Map).forEach((id, st) => peerStatus[id as String] = (st as Map).cast<String, dynamic>());
+          for (final id in (r['status'] as Map).keys) {
+            _statusAt[id as String] = now;
+          }
         }
       }
     } catch (_) {
@@ -348,6 +366,12 @@ class AppState extends ChangeNotifier {
     if (!Platform.isAndroid) return;
     final s = await AndroidBridge.hostStatus();
     if (!mapEquals(s, hostStatus)) {
+      if (s['batteryLevel'] != hostStatus['batteryLevel'] || s['charging'] != hostStatus['charging']) {
+        // paired devices see it on this phone's card
+        try {
+          await node.call('deviceStatus', {'battery': s['batteryLevel'], 'charging': s['charging']});
+        } catch (_) {}
+      }
       hostStatus = s;
       notifyListeners();
     }

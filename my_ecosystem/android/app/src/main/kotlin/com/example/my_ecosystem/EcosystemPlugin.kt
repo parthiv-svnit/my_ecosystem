@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -111,6 +112,19 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
         if (a != null) a.startActivity(i) else context.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
+    /** Battery charge in percent, or -1 when unknown. */
+    private fun batteryLevel(): Int = try {
+        context.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+    } catch (_: Exception) {
+        -1
+    }
+
+    private fun charging(): Boolean = try {
+        context.getSystemService(BatteryManager::class.java).isCharging
+    } catch (_: Exception) {
+        false
+    }
+
     private fun allFiles(): Boolean =
         if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
@@ -151,6 +165,9 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
                     "autoConsent" to Projection.autoConsent(context),
                     "overlay" to Overlay.canUse(context),
                     "battery" to context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName),
+                    // shown on paired devices' cards for this phone
+                    "batteryLevel" to batteryLevel(),
+                    "charging" to charging(),
                 )
             }
             "setAllowControl" -> ShellLink.setAllowControl(context, args == true)

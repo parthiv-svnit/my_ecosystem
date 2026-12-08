@@ -454,9 +454,13 @@ class FileService {
     required this.emit,
     required this.open,
     required this.lanes,
+    this.status,
   });
 
   final String platform;
+
+  /// This device's status for paired devices (a phone's battery), in the greeting.
+  final Map<String, dynamic> Function()? status;
   final String Function() inbox;
   final bool Function() allowBrowse;
   final int Function() lanes;
@@ -497,7 +501,7 @@ class FileService {
 
   /// The `files` channel: JSON request lines, one JSON reply line each.
   Future<void> serveFiles(Conn c, Map<String, dynamic> hello, Peer peer) async {
-    c.writeLine('OK ${jsonEncode({'ch': Ch.files, 'platform': platform, 'inbox': inbox(), 'sep': _sep})}');
+    c.writeLine('OK ${jsonEncode({...?status?.call(), 'ch': Ch.files, 'platform': platform, 'inbox': inbox(), 'sep': _sep})}');
     while (true) {
       final String line;
       try {
