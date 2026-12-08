@@ -33,6 +33,7 @@ class NativeVideo {
   int? id;
   int? textureId;
   StreamSubscription<Map<String, dynamic>>? _sub;
+  bool _closed = false;
 
   /// Connects to the proxy and starts decoding. Returns the Flutter texture id.
   Future<int> open({
@@ -48,7 +49,13 @@ class NativeVideo {
       'hello': hello,
       'bt709': bt709,
     });
-    id = (r!['id'] as num).toInt();
+    final newId = (r!['id'] as num).toInt();
+    if (_closed) {
+      // closed while it was opening: don't leave the decoder (and the device's stream) running
+      await _ch.invokeMethod('close', {'id': newId});
+      throw StateError('video closed while opening');
+    }
+    id = newId;
     textureId = (r['texture'] as num).toInt();
     final myId = id;
     _sub = _events.stream.where((e) => (e['id'] as num?)?.toInt() == myId).listen(onEvent);
@@ -62,6 +69,7 @@ class NativeVideo {
   }
 
   Future<void> close() async {
+    _closed = true;
     final i = id;
     id = null;
     textureId = null;

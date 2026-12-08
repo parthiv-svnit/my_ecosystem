@@ -50,6 +50,10 @@ class _RemoteScreenState extends State<RemoteScreen>
   Timer? _retry;
   final Stopwatch _clock = Stopwatch()..start();
   bool _closing = false;
+  // Bumped by each connect and each teardown: a _connect() overtaken (the screen closed, the
+  // link lost) stops at its next step instead of opening streams nobody closes.
+  int _gen = 0;
+  int _videoGen = 0; // the same for _startVideo(), bumped by _stopVideo()
   int _attempt = 0;
 
   // video
@@ -148,12 +152,15 @@ class _RemoteScreenState extends State<RemoteScreen>
   Future<void> _connect() async {
     _retry?.cancel();
     if (_closing) return;
+    final gen = ++_gen;
+    bool stale() => _closing || gen != _gen;
     setState(() {
       _status = _attempt == 0 ? 'Connecting to ${widget.peer.name}…' : 'Reconnecting to ${widget.peer.name}…';
       _failed = false;
     });
     try {
       await app.prepare(widget.peer.id);
+      if (stale()) return;
       _target = ProxyTarget(
         port: app.proxyPort,
         token: app.proxyToken,
@@ -161,6 +168,7 @@ class _RemoteScreenState extends State<RemoteScreen>
         route: app.routeFor(widget.peer.id),
       );
       final ctl = await ViewerChannel.open(_target, Ch.control, {'clip': true});
+      if (stale()) return ctl.close();
       _ctl = ctl;
       _route = ctl.info['route'] as String? ?? '';
       _screenW = (ctl.info['screen_w'] as num?)?.toInt() ?? _screenW;
@@ -172,11 +180,13 @@ class _RemoteScreenState extends State<RemoteScreen>
       if (pcHost) {
         // The pointer is drawn here; the PC's reports only matter for moves we didn't make.
         final cur = await ViewerChannel.open(_target, Ch.cursor, {'hz': _route == 'remote' ? 20 : 240});
+        if (stale()) return cur.close();
         _cur = cur;
         final parser = PacketParser(_onCursorPacket);
         _subs.add(cur.stream.listen(parser.add, onError: (_) {}));
       }
       await _startVideo(s.codec);
+      if (stale()) return;
       _ping?.cancel();
       _ping = Timer.periodic(const Duration(seconds: 1), (_) {
         _send('PING:${_clock.elapsedMicroseconds}');
@@ -186,14 +196,21 @@ class _RemoteScreenState extends State<RemoteScreen>
       _pushClipboard();
       if (mounted) setState(() => _status = null);
     } on ChannelError catch (e) {
+      if (stale()) return;
       final permanent = e.reply.contains('unpaired') || e.reply.contains('bad_auth');
       _lost(e.friendly, retry: !permanent);
+    } on TimeoutException {
+      if (!stale()) _lost('${widget.peer.name} didn’t answer in time.');
+    } on SocketException {
+      if (!stale()) _lost('The connection to ${widget.peer.name} failed.');
     } catch (e) {
-      _lost(e.toString().replaceFirst('Exception: ', ''));
+      if (!stale()) _lost(e.toString().replaceFirst('Exception: ', ''));
     }
   }
 
   Future<void> _startVideo(String codec) async {
+    final gen = ++_videoGen;
+    bool stale() => _closing || gen != _videoGen;
     _gotVideo = false;
     _videoNote = null;
     final opts = {
@@ -207,6 +224,9 @@ class _RemoteScreenState extends State<RemoteScreen>
       final dec = H264Decoder();
       _h264 = dec;
       final id = await dec.start(_target, opts, _onH264Event);
+      // Stopped or restarted meanwhile: that already stopped this decoder (stops and starts
+      // reach the one native receiver in order), and stopping it again could stop the next one.
+      if (stale()) return;
       if (mounted) {
         setState(() {
           _codec = 'h264';
@@ -217,6 +237,7 @@ class _RemoteScreenState extends State<RemoteScreen>
       // 'ack_jpeg': this viewer acknowledges JPEG frames as well, so the host can keep
       // them from piling up on a slow link (older viewers only acknowledged H.264).
       final ch = await ViewerChannel.open(_target, Ch.video, {...opts, 'codec': 'jpeg', 'ack_jpeg': true});
+      if (stale()) return ch.close();
       _jpegReceived = 0;
       _jpeg = ch;
       _applyVideoInfo(ch.info);
@@ -228,6 +249,7 @@ class _RemoteScreenState extends State<RemoteScreen>
   }
 
   Future<void> _stopVideo() async {
+    _videoGen++;
     final h = _h264;
     _h264 = null;
     _textureId = null;
@@ -254,6 +276,7 @@ class _RemoteScreenState extends State<RemoteScreen>
   }
 
   void _closeAll() {
+    _gen++;
     _ping?.cancel();
     for (final x in _subs) {
       x.cancel();

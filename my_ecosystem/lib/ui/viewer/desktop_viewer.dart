@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -260,6 +261,7 @@ class ScreenSession extends ChangeNotifier {
   final Stopwatch _clock = Stopwatch()..start();
   bool _disposed = false;
   int _attempt = 0;
+  int _gen = 0; // bumped by each connect and each teardown: a connect() overtaken stops at its next step
 
   int? textureId;
   Size videoSize = Size.zero;
@@ -305,11 +307,14 @@ class ScreenSession extends ChangeNotifier {
   Future<void> connect() async {
     _retry?.cancel();
     if (_disposed) return;
+    final gen = ++_gen;
+    bool stale() => _disposed || gen != _gen;
     error = null;
     status = _attempt == 0 ? 'Connecting to ${peer.name}…' : 'Reconnecting to ${peer.name}…';
     _notify();
     try {
       await app.prepare(peer.id);
+      if (stale()) return;
       final target = ProxyTarget(
         port: app.proxyPort,
         token: app.proxyToken,
@@ -317,7 +322,7 @@ class ScreenSession extends ChangeNotifier {
         route: app.routeFor(peer.id),
       );
       final ctl = await ViewerChannel.open(target, Ch.control, {'clip': true});
-      if (_disposed) return ctl.close();
+      if (stale()) return ctl.close();
       _ctl = ctl;
       route = ctl.info['route'] as String? ?? '';
       direct = ctl.info['direct'] == true;
@@ -326,6 +331,7 @@ class ScreenSession extends ChangeNotifier {
           onDone: () => _lost('Connection closed'), onError: (Object _) => _lost('Connection lost')));
       if (!phone) {
         final cur = await ViewerChannel.open(target, Ch.cursor, {'hz': 240});
+        if (stale()) return cur.close();
         _cur = cur;
         _subs.add(cur.stream.listen(PacketParser(_onCursorPacket).add, onError: (_) {}));
       }
@@ -340,12 +346,14 @@ class ScreenSession extends ChangeNotifier {
       };
       final v = NativeVideo();
       _video = v;
-      textureId = await v.open(
+      final tid = await v.open(
         port: app.proxyPort,
         hello: jsonEncode(target.hello(Ch.video, opts)),
         bt709: phone,
         onEvent: _onVideoEvent,
       );
+      if (stale()) return; // whatever overtook this closed v
+      textureId = tid;
       screenDark = phone && direct && app.ui.phoneScreenOff;
       _attempt = 0;
       status = 'Waiting for the picture…';
@@ -354,13 +362,20 @@ class ScreenSession extends ChangeNotifier {
       _notify();
       unawaited(pushClipboard());
     } on ChannelError catch (e) {
-      _lost(e.friendly, retry: !(e.reply.contains('unpaired') || e.reply.contains('bad_auth')));
+      if (!stale()) _lost(e.friendly, retry: !(e.reply.contains('unpaired') || e.reply.contains('bad_auth')));
     } catch (e) {
-      _lost(e.toString().replaceFirst('Exception: ', ''));
+      if (!stale()) _lost(_explain(e));
     }
   }
 
+  String _explain(Object e) => switch (e) {
+        TimeoutException() => '${peer.name} didn’t answer in time.',
+        SocketException() => 'The connection to ${peer.name} failed.',
+        _ => e.toString().replaceFirst('Exception: ', ''),
+      };
+
   void _closeChannels() {
+    _gen++;
     _ping?.cancel();
     for (final s in _subs) {
       s.cancel();
@@ -401,6 +416,7 @@ class ScreenSession extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _retry?.cancel();
+    _moveTimer?.cancel(); // a coalesced pointer move would go out after the channels close
     releaseAll();
     _closeChannels();
     super.dispose();
