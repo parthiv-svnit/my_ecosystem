@@ -560,6 +560,8 @@ class FileService {
         });
         return {'ok': true, 'path': path, 'entries': entries};
       case 'walk':
+        // gone since it was listed: say so, rather than "done" with nothing in it
+        if (await FileSystemEntity.type(path) == FileSystemEntityType.notFound) return {'ok': false, 'error': 'not_found'};
         final files = await walkLocal([path]);
         return {'ok': true, 'files': files};
       case 'stat':
@@ -1095,6 +1097,7 @@ class FileService {
     final s = e.toString();
     if (s.contains('browse_disabled')) return 'File access is turned off on the other device';
     if (s.contains('permission_denied')) return 'Permission denied on the other device';
+    if (s.contains('not_found')) return 'Not found on the other device (moved or deleted?)';
     if (s.contains('unreachable') || e is SocketException) return 'Connection lost';
     return s.replaceFirst('Exception: ', '');
   }
