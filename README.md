@@ -61,7 +61,7 @@ These files come from [building the project](#build-from-source).
 
 The device now appears under **My devices** on both sides. Pairing works both ways: either device can control the other.
 
-Every time the app opens, it asks how to connect:
+Pick how to connect with the **Local / Wired / Remote** switch at the top of the **Devices** page (on the PC also in the tray menu). The app remembers the choice:
 
 - **Local:** devices on the same Wi-Fi or hotspot find each other automatically. 5 GHz Wi-Fi is best.
 - **Wired:** a USB cable. The PC sets up `adb reverse` / `adb forward` for every phone with USB debugging on. Lowest latency, no Wi-Fi needed. The Windows build bundles adb.
@@ -93,9 +93,14 @@ The *"Ecosystem is active"* notification is required by Android for background r
 
 ## Using it
 
+The app has three pages, **Devices**, **Transfers** and **Settings**: in a side bar on the PC and on tablets, along the bottom on phones.
+
 ### Devices page
 
-- **Screen / Control** opens a device's screen; **Files** opens its storage.
+- **Click a device** (or its **Connect** button) to see and control its screen. On the PC a phone shows up as a phone. **Files** opens its storage.
+- Each card shows how the device is reachable on the chosen connection (its address on Local), when it was last seen, and a phone's **battery**.
+- The **⋮** menu on a card: **Ring phone** (20 s at full volume, even on silent; the phone's power button stops it), **Send clipboard**, rename, unpair.
+- On the PC, the **tray menu** lists the devices you can reach right now (click one to connect) and switches Local / Wired / Remote. Keyboard: **F5** or **Ctrl+R** re-checks the devices, **Ctrl+N** pairs one, **Ctrl+1 / 2 / 3** switch pages.
 - Tick several devices to **send files to all of them**, or (on the PC) **Open screens** side by side.
 - The **drop box** at the top sends whatever you drop or pick to the ticked devices, or to every reachable one.
 - Refresh (⟳ or pull down) re-checks every device. It also re-checks every 20 s.
@@ -234,7 +239,7 @@ ecosystem_ai/
 - **A device shows "Not on this network":** both devices need the same network with client isolation off (campus and guest Wi-Fi often isolate clients), and Windows Firewall must allow Ecosystem. Otherwise use a phone hotspot, Wired, or Remote.
 - **Wired shows nothing:** turn on USB debugging and accept "Allow USB debugging?" on the phone. `adb devices` should list it.
 - **Remote can't connect peer-to-peer:** add a TURN server in *Settings → Remote* on both devices.
-- **Remote feels slow:** on the phone open *More → Show stats*. *input* and *video* are the app's round trips; the last line is the network path and its own round trip (the PC also writes it to `%APPDATA%\Ecosystem\Ecosystem\remote.log`). If the network round trip is already high, or the path is relayed, the network is the limit. If the PC gets its internet from the same phone's hotspot, use **Local** instead: Remote would loop through the mobile network and back. Over a mobile connection keep *Compatibility mode (JPEG)* off unless the picture stays black without it: H.264 needs several times less data for the same sharpness, so it stays sharper and smoother on a slow link.
+- **Remote feels slow:** on the phone open *More → Show connection stats*. *input* and *video* are the app's round trips; the last line is the network path and its own round trip (the PC also writes it to `%APPDATA%\Ecosystem\Ecosystem\remote.log`). If the network round trip is already high, or the path is relayed, the network is the limit. If the PC gets its internet from the same phone's hotspot, use **Local** instead: Remote would loop through the mobile network and back. Over a mobile connection keep *Compatibility mode (JPEG)* off unless the picture stays black without it: H.264 needs several times less data for the same sharpness, so it stays sharper and smoother on a slow link.
 - **The phone asks "Start now":** plug it into the PC once with Ecosystem running ([Direct access](#direct-access-control-a-phone-you-cant-reach)).
 - **Touches don't work on a Xiaomi phone:** enable *USB debugging (Security settings)* in Developer options.
-- **The PC picture stays black on a phone:** open *More* and turn on *Compatibility mode (JPEG)*.
+- **The PC picture stays black on a phone:** when frames arrive but the phone can't show them, the app switches to *Compatibility mode (JPEG)* by itself after a few seconds and keeps it. It's also under *More → Picture*.

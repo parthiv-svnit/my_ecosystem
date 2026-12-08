@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../theme.dart';
+
 /// key name (see engine/win32.py VK map), down?
 typedef KeyHandler = void Function(String key, bool down);
 
@@ -208,7 +210,10 @@ class _PcKeyboardState extends State<PcKeyboard> {
     final rows = _nav ? _navRows : _mainRows;
     return Container(
       height: widget.height,
-      color: const Color(0xF0121318),
+      decoration: const BoxDecoration(
+        color: AppColors.surface,
+        border: Border(top: BorderSide(color: AppColors.border)),
+      ),
       padding: const EdgeInsets.fromLTRB(3, 4, 3, 4),
       child: Column(
         children: [
@@ -229,13 +234,13 @@ class _PcKeyboardState extends State<PcKeyboard> {
     final pressed = _pressed.contains(k.key) || mod != _Mod.off || (k.kind == _Kind.caps && _caps);
     final Color bg;
     if (mod == _Mod.locked) {
-      bg = const Color(0xFF2563EB);
+      bg = AppColors.accent;
     } else if (pressed) {
       bg = const Color(0xFF4F46E5);
     } else if (k.kind != _Kind.normal || k.label.length > 1 || k.icon != null) {
-      bg = const Color(0xFF23252D);
+      bg = AppColors.field;
     } else {
-      bg = const Color(0xFF32353F);
+      bg = const Color(0xFF2A3040);
     }
     final label = _label(k);
     return Expanded(

@@ -105,6 +105,12 @@ class PeerView {
   String get name => j['name'] as String? ?? 'Device';
   String get platform => j['platform'] as String? ?? '?';
   bool get isPhone => platform == 'android' || platform == 'ios';
+
+  /// When it last connected to this device, or this device to it.
+  DateTime? get lastSeen {
+    final ms = j['lastSeen'];
+    return ms is num ? DateTime.fromMillisecondsSinceEpoch(ms.toInt()) : null;
+  }
 }
 
 /// Everything the UI needs, in one place.
@@ -138,9 +144,6 @@ class AppState extends ChangeNotifier {
   List<String> pendingShared = [];
   Map<String, dynamic> hostStatus = {};
   String? adbPath;
-
-  /// The user picked Local / Remote on the start screen this session.
-  bool modeChosen = false;
 
   /// Devices ticked on the home screen (send files to several at once, open several screens).
   final Set<String> selected = {};
@@ -182,6 +185,9 @@ class AppState extends ChangeNotifier {
 
   bool isWired(String id) => ((state['wired'] as List?) ?? []).contains(id);
   bool isWireless(String id) => ((state['wireless'] as Map?) ?? {}).containsKey(id);
+
+  /// Its address on this network, while it announces itself here.
+  String? lanAddress(String id) => ((state['wireless'] as Map?) ?? {})[id] as String?;
   bool isRemoteOnline(String id) => remote?.isOnline(id) ?? false;
   bool hasTunnel(String id) => ((state['tunnels'] as List?) ?? []).contains(id);
 
@@ -461,8 +467,10 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setMode(String mode, {String? localKind}) async {
+    final before = selectedRoute;
     ui.mode = mode;
     if (localKind != null) ui.localKind = localKind;
+    if (selectedRoute == before) return;
     reach.clear();
     notifyListeners(); // the switch and every device card follow at once
     unawaited(saveUi());
@@ -581,15 +589,7 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void chooseMode(String mode, {String? localKind}) {
-    modeChosen = true;
-    unawaited(setMode(mode, localKind: localKind));
-  }
-
-  void backToModes() {
-    modeChosen = false;
-    notifyListeners();
-  }
+  void chooseMode(String mode, {String? localKind}) => unawaited(setMode(mode, localKind: localKind));
 
   void toast(String msg) => _toasts.add(msg);
 

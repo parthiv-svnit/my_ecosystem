@@ -5,8 +5,11 @@ import 'package:flutter/material.dart';
 import '../app_state.dart';
 import '../core/constants.dart';
 import '../platform/android_bridge.dart';
+import 'components.dart';
+import 'theme.dart';
 
-const accent = Color(0xFF818CF8);
+/// Accent for icons and text on dark backgrounds.
+const accent = AppColors.accentBright;
 
 void showToast(BuildContext context, String msg, {SnackBarAction? action}) {
   ScaffoldMessenger.maybeOf(context)
@@ -20,29 +23,36 @@ Future<String?> promptText(BuildContext context, String title, String hint, {Str
     context: context,
     builder: (ctx) => AlertDialog(
       title: Text(title),
-      content: TextField(
-        controller: c,
-        autofocus: true,
-        decoration: InputDecoration(hintText: hint),
-        onSubmitted: (v) => Navigator.pop(ctx, v),
+      content: SizedBox(
+        width: 360,
+        child: TextField(
+          controller: c,
+          autofocus: true,
+          decoration: InputDecoration(hintText: hint),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
+        ),
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('OK')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Save')),
       ],
     ),
   );
 }
 
-Future<bool> confirm(BuildContext context, String title, String body, String yes) async {
+Future<bool> confirm(BuildContext context, String title, String body, String yes, {bool destructive = true}) async {
   final r = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
       title: Text(title),
-      content: Text(body),
+      content: SizedBox(width: 360, child: Text(body)),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(yes)),
+        FilledButton(
+          style: destructive ? FilledButton.styleFrom(backgroundColor: AppColors.danger) : null,
+          onPressed: () => Navigator.pop(ctx, true),
+          child: Text(yes),
+        ),
       ],
     ),
   );
@@ -65,12 +75,37 @@ IconData fileIcon(String name) {
   };
 }
 
+/// Colour family of a file type, so lists are easy to scan.
+Tone fileTone(String name) {
+  final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
+  return switch (ext) {
+    'jpg' || 'jpeg' || 'png' || 'gif' || 'webp' || 'heic' || 'bmp' => Tone.success,
+    'mp4' || 'mkv' || 'mov' || 'avi' || 'webm' || '3gp' => Tone.danger,
+    'mp3' || 'wav' || 'flac' || 'm4a' || 'aac' || 'ogg' || 'opus' => Tone.info,
+    'pdf' => Tone.danger,
+    'zip' || 'rar' || '7z' || 'tar' || 'gz' || 'apk' || 'exe' || 'msi' => Tone.warning,
+    _ => Tone.neutral,
+  };
+}
+
+/// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", or the date.
+String timeAgo(DateTime t, {DateTime? now}) {
+  final d = (now ?? DateTime.now()).difference(t);
+  if (d.inMinutes < 1) return 'just now';
+  if (d.inHours < 1) return '${d.inMinutes} min ago';
+  if (d.inDays < 1) return '${d.inHours} h ago';
+  if (d.inDays == 1) return 'yesterday';
+  if (d.inDays < 7) return '${d.inDays} days ago';
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return 'on ${t.day} ${months[t.month - 1]}';
+}
+
 IconData platformIcon(String platform) => switch (platform) {
-      'android' => Icons.smartphone,
+      'android' => Icons.smartphone_outlined,
       'windows' => Icons.desktop_windows_outlined,
-      'macos' => Icons.laptop_mac,
-      'linux' => Icons.computer,
-      _ => Icons.devices_other,
+      'macos' => Icons.laptop_mac_outlined,
+      'linux' => Icons.computer_outlined,
+      _ => Icons.devices_other_outlined,
     };
 
 Future<void> openLocal(String path, {bool folder = false}) async {
@@ -97,6 +132,7 @@ class TransferTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
     final total = (t['total'] as num?)?.toInt() ?? 0;
     final done = (t['done'] as num?)?.toInt() ?? 0;
     final state = t['state'] as String? ?? 'running';
@@ -117,38 +153,59 @@ class TransferTile extends StatelessWidget {
       'cancelled' => 'Cancelled',
       _ => 'Failed: ${t['error'] ?? ''}',
     };
-    final icon = switch (state) {
-      'done' => const Icon(Icons.check_circle, color: Colors.greenAccent),
-      'failed' => const Icon(Icons.error, color: Colors.redAccent),
-      'cancelled' => const Icon(Icons.cancel, color: Colors.white38),
-      _ => Icon(dir == 'send' ? Icons.upload : Icons.download, color: accent),
+    final (IconData icon, Tone tone) = switch (state) {
+      'done' => (Icons.check_rounded, Tone.success),
+      'failed' => (Icons.error_outline, Tone.danger),
+      'cancelled' => (Icons.block, Tone.neutral),
+      _ => (dir == 'send' ? Icons.north_rounded : Icons.south_rounded, Tone.accent),
     };
-    return ListTile(
-      dense: compact,
-      leading: icon,
-      title: Text(title + (t['current'] != null && state == 'running' && !compact ? ' · ${t['current']}' : ''),
-          maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        if (state == 'running') ...[
-          const SizedBox(height: 4),
-          LinearProgressIndicator(value: total > 0 ? p : null, minHeight: 4, borderRadius: BorderRadius.circular(2)),
-          const SizedBox(height: 4),
-        ],
-        Text(sub, maxLines: 2, overflow: TextOverflow.ellipsis),
+    final current = t['current'] as String?;
+    final Widget? trailing = state == 'running'
+        ? IconButton(
+            tooltip: 'Cancel',
+            icon: const Icon(Icons.close, size: 20),
+            onPressed: () => AppState.instance.cancelTransfer(t['id'] as String),
+          )
+        : (state == 'done' && dir != 'send' && t['dest'] != null)
+            ? IconButton(
+                tooltip: 'Show in folder',
+                icon: const Icon(Icons.folder_open_outlined, size: 20),
+                onPressed: () => openLocal(t['dest'] as String, folder: true),
+              )
+            : null;
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: Space.lg, vertical: compact ? Space.sm : Space.md),
+      child: Row(children: [
+        IconTile(icon, tone: tone, size: compact ? 32 : 38),
+        const SizedBox(width: Space.md),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Flexible(child: Text(title, style: text.titleSmall, maxLines: 1, overflow: TextOverflow.ellipsis)),
+              if (current != null && state == 'running' && !compact) ...[
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text('· $current',
+                      style: text.bodySmall, maxLines: 1, overflow: TextOverflow.ellipsis),
+                ),
+              ],
+            ]),
+            if (state == 'running') ...[
+              const SizedBox(height: 6),
+              LinearProgressIndicator(value: total > 0 ? p : null, minHeight: 4, borderRadius: BorderRadius.circular(2)),
+            ],
+            const SizedBox(height: 4),
+            Text(sub,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: text.bodySmall?.copyWith(
+                  fontFeatures: tabular,
+                  color: state == 'failed' ? AppColors.dangerText : AppColors.textMuted,
+                )),
+          ]),
+        ),
+        if (trailing != null) ...[const SizedBox(width: Space.xs), trailing],
       ]),
-      trailing: state == 'running'
-          ? IconButton(
-              tooltip: 'Cancel',
-              icon: const Icon(Icons.close),
-              onPressed: () => AppState.instance.cancelTransfer(t['id'] as String),
-            )
-          : (state == 'done' && dir != 'send' && t['dest'] != null)
-              ? IconButton(
-                  tooltip: 'Open folder',
-                  icon: const Icon(Icons.folder_open),
-                  onPressed: () => openLocal(t['dest'] as String, folder: true),
-                )
-              : null,
     );
   }
 

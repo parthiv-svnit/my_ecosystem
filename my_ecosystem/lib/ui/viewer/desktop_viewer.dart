@@ -12,7 +12,9 @@ import 'package:window_manager/window_manager.dart';
 import '../../app_state.dart';
 import '../../core/constants.dart';
 import '../../platform/native_video.dart';
+import '../components.dart';
 import '../files_screen.dart';
+import '../theme.dart';
 import '../widgets.dart';
 import 'channels.dart';
 
@@ -23,11 +25,25 @@ class DesktopViewerScreen extends StatefulWidget {
   const DesktopViewerScreen({super.key, required this.peers});
   final List<PeerView> peers;
 
+  /// Shows [p]'s screen: as a tab of the viewer that's open, or in a new one.
+  static void show(NavigatorState nav, PeerView p) {
+    final open = _DesktopViewerScreenState._current;
+    if (open != null && open.mounted) {
+      // bring the viewer back to the front (its Files page, say, may be over it)
+      final route = ModalRoute.of(open.context);
+      if (route != null && !route.isCurrent) nav.popUntil((r) => r == route);
+      open._add(p);
+    } else {
+      nav.push(MaterialPageRoute(builder: (_) => DesktopViewerScreen(peers: [p])));
+    }
+  }
+
   @override
   State<DesktopViewerScreen> createState() => _DesktopViewerScreenState();
 }
 
 class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
+  static _DesktopViewerScreenState? _current; // the viewer on show (see DesktopViewerScreen.show)
   AppState get app => AppState.instance;
   final List<ScreenSession> _sessions = [];
   int _active = 0;
@@ -37,6 +53,7 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
   @override
   void initState() {
     super.initState();
+    _current = this;
     for (final p in widget.peers) {
       _add(p);
     }
@@ -73,6 +90,7 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
 
   @override
   void dispose() {
+    if (_current == this) _current = null;
     for (final s in _sessions) {
       s.removeListener(_changed);
       s.dispose();
@@ -96,21 +114,25 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
     }
     final picked = await showDialog<PeerView>(
       context: context,
-      builder: (ctx) => SimpleDialog(
+      builder: (ctx) => AlertDialog(
         title: const Text('Open another screen'),
-        children: [
-          for (final p in choices)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(ctx, p),
-              child: Row(children: [
-                Icon(platformIcon(p.platform), size: 20),
-                const SizedBox(width: 12),
-                Expanded(child: Text(p.name)),
-                Text(app.available(p.id) ? 'available' : 'not reachable',
-                    style: TextStyle(color: app.available(p.id) ? Colors.greenAccent : Colors.white38, fontSize: 12)),
-              ]),
-            ),
-        ],
+        content: SizedBox(
+          width: 420,
+          child: SingleChildScrollView(
+            child: SettingsGroup(children: [
+              for (final p in choices)
+                SettingsTile(
+                  icon: platformIcon(p.platform),
+                  iconTone: app.available(p.id) ? Tone.accent : Tone.neutral,
+                  title: p.name,
+                  subtitle: app.available(p.id) ? 'Reachable now' : 'Not reachable on the current connection',
+                  trailing: const Icon(Icons.chevron_right, color: AppColors.textFaint),
+                  onTap: () => Navigator.pop(ctx, p),
+                ),
+            ]),
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel'))],
       ),
     );
     if (picked != null) _add(picked);
@@ -158,7 +180,7 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
                 width: w,
                 height: h,
                 decoration: BoxDecoration(
-                  border: Border.all(color: i == _active ? accent : const Color(0xFF22242C), width: 1.5),
+                  border: Border.all(color: i == _active ? AppColors.accent : AppColors.border, width: 1.5),
                 ),
                 child: SessionView(key: ValueKey(_sessions[i]), session: _sessions[i], compact: true),
               ),
@@ -167,28 +189,35 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
       });
 
   Widget _topBar(ScreenSession? active) => Container(
-        height: 46,
-        color: const Color(0xFF15161B),
+        height: 48,
+        decoration: const BoxDecoration(
+          color: AppColors.surface,
+          border: Border(bottom: BorderSide(color: AppColors.border)),
+        ),
         child: Row(children: [
+          const SizedBox(width: 4),
           IconButton(
             tooltip: 'Back to devices',
             icon: const Icon(Icons.arrow_back, size: 20),
             onPressed: () => Navigator.pop(context),
           ),
+          const SizedBox(width: 2),
           Expanded(
             child: ListView(scrollDirection: Axis.horizontal, children: [
               for (var i = 0; i < _sessions.length; i++) _tab(i),
-              IconButton(tooltip: 'Open another device', icon: const Icon(Icons.add, size: 20), onPressed: _addMenu),
+              Center(
+                child: IconButton(tooltip: 'Open another device', icon: const Icon(Icons.add, size: 20), onPressed: _addMenu),
+              ),
             ]),
           ),
-          if (active != null) ...[
-            Text(active.statsLine, style: const TextStyle(color: Colors.white54, fontSize: 12)),
-            const SizedBox(width: 8),
+          if (active != null && active.statsLine.isNotEmpty) ...[
+            _StatsChip(session: active),
+            const SizedBox(width: 6),
           ],
           if (_sessions.length > 1)
             IconButton(
               tooltip: _grid ? 'One at a time' : 'Side by side',
-              icon: Icon(_grid ? Icons.crop_square : Icons.grid_view, size: 20),
+              icon: Icon(_grid ? Icons.crop_square : Icons.grid_view_rounded, size: 20),
               onPressed: () => setState(() => _grid = !_grid),
             ),
           IconButton(
@@ -203,31 +232,35 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
   Widget _tab(int i) {
     final s = _sessions[i];
     final selected = i == _active;
-    final color = s.error != null
-        ? Colors.redAccent
-        : s.status == null
-            ? Colors.greenAccent
-            : Colors.amber;
+    final t = Theme.of(context).textTheme;
+    final tone = s.error != null ? Tone.danger : (s.status == null ? Tone.success : Tone.warning);
+    final fg = selected ? AppColors.text : AppColors.textMuted;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 7),
       child: Material(
-        color: selected ? const Color(0xFF2A2C38) : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
+        color: selected ? AppColors.raised : Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(Radii.sm),
+          side: BorderSide(color: selected ? AppColors.borderStrong : Colors.transparent),
+        ),
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(Radii.sm),
           onTap: () => setState(() => _active = i),
           child: Padding(
             padding: const EdgeInsets.only(left: 10, right: 2),
             child: Row(children: [
-              Icon(platformIcon(s.peer.platform), size: 16, color: Colors.white70),
-              const SizedBox(width: 6),
-              Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
-              const SizedBox(width: 6),
-              Text(s.peer.name, style: const TextStyle(fontSize: 13)),
+              Icon(platformIcon(s.peer.platform), size: 16, color: fg),
+              const SizedBox(width: 8),
+              Text(s.peer.name, style: t.labelLarge?.copyWith(color: fg, fontWeight: FontWeight.w500)),
+              const SizedBox(width: 8),
+              StatusDot(tone, size: 7),
               if (s.direct)
                 const Padding(
                   padding: EdgeInsets.only(left: 6),
-                  child: Tooltip(message: 'Direct access: no prompt, real touch', child: Icon(Icons.bolt, size: 14, color: accent)),
+                  child: Tooltip(
+                    message: 'Direct access: no prompt, real touch',
+                    child: Icon(Icons.bolt, size: 14, color: AppColors.accentBright),
+                  ),
                 ),
               IconButton(
                 visualDensity: VisualDensity.compact,
@@ -239,6 +272,29 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Route, frame rate, bitrate and round trip of the screen on show, with a dot for how
+/// quick it feels.
+class _StatsChip extends StatelessWidget {
+  const _StatsChip({required this.session});
+  final ScreenSession session;
+
+  @override
+  Widget build(BuildContext context) {
+    final ms = session.videoRttMs >= 0 ? session.videoRttMs : session.rttMs;
+    final tone = ms < 0 ? Tone.neutral : (ms < 80 ? Tone.success : (ms < 200 ? Tone.warning : Tone.danger));
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(color: AppColors.field, borderRadius: BorderRadius.circular(999)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        StatusDot(tone, size: 7),
+        const SizedBox(width: 7),
+        Text(session.statsLine,
+            style: Theme.of(context).textTheme.labelMedium?.copyWith(color: AppColors.textMuted, fontFeatures: tabular)),
+      ]),
     );
   }
 }
@@ -796,6 +852,7 @@ class _SessionViewState extends State<SessionView> {
   ScreenSession get s => widget.session;
   final FocusNode _focus = FocusNode(debugLabel: 'remote-screen');
   Rect _video = Rect.zero;
+  double _corner = 0; // a phone's screen corners (it's drawn as a phone)
   bool _drag = false;
 
   @override
@@ -860,9 +917,17 @@ class _SessionViewState extends State<SessionView> {
       child: LayoutBuilder(builder: (context, c) {
         final box = Size(c.maxWidth, c.maxHeight);
         final vs = s.videoSize.isEmpty ? (s.phone ? const Size(1080, 2400) : const Size(1920, 1080)) : s.videoSize;
-        final scale = math.min(box.width / vs.width, box.height / vs.height);
+        // a phone is shown as a phone: a bezel round its screen, with room around it
+        final phone = s.phone;
+        final margin = phone ? (widget.compact ? 10.0 : 24.0) : 0.0;
+        final bezel = phone ? (widget.compact ? 6.0 : 11.0) : 0.0;
+        final room = margin + bezel;
+        final scale = math.max(
+            0.0, math.min((box.width - 2 * room) / vs.width, (box.height - 2 * room) / vs.height));
         final w = vs.width * scale, h = vs.height * scale;
         _video = Rect.fromLTWH((box.width - w) / 2, (box.height - h) / 2, w, h);
+        _corner = phone ? (math.min(w, h) * 0.075).clamp(4.0, 34.0) : 0;
+        final inPhone = phone && w >= 180 && h >= 180;
         return Focus(
           focusNode: _focus,
           onKeyEvent: (_, e) => s.key(e),
@@ -903,33 +968,60 @@ class _SessionViewState extends State<SessionView> {
                 if (n != null) s.scroll(n, e.panDelta.dx / 60, e.panDelta.dy / 60);
               },
               child: Stack(children: [
-                const Positioned.fill(child: ColoredBox(color: Colors.black)),
+                Positioned.fill(
+                  child: phone
+                      ? const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: RadialGradient(
+                              radius: 1.1,
+                              colors: [Color(0xFF161A26), Color(0xFF07080B)],
+                            ),
+                          ),
+                        )
+                      : const ColoredBox(color: Colors.black),
+                ),
+                if (phone && !_video.isEmpty)
+                  Positioned.fromRect(
+                    rect: _video.inflate(bezel),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF050608),
+                        borderRadius: BorderRadius.circular(_corner + bezel),
+                        border: Border.all(color: const Color(0xFF2C3242), width: 1.5),
+                        boxShadow: const [
+                          BoxShadow(color: Color(0xA6000000), blurRadius: 40, offset: Offset(0, 18)),
+                          BoxShadow(color: Color(0x1F6366F1), blurRadius: 70, spreadRadius: 4),
+                        ],
+                      ),
+                    ),
+                  ),
                 if (s.textureId != null)
                   Positioned.fromRect(
                     rect: _video,
-                    child: Texture(textureId: s.textureId!, filterQuality: FilterQuality.medium),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(_corner),
+                      child: Texture(textureId: s.textureId!, filterQuality: FilterQuality.medium),
+                    ),
                   ),
-                if (s.status != null || s.error != null) Positioned.fill(child: _overlay()),
+                if (s.status != null || s.error != null)
+                  if (inPhone)
+                    Positioned.fromRect(rect: _video, child: _overlay(inPhone: true))
+                  else
+                    Positioned.fill(child: _overlay()),
                 if (s.inputProblem != null && s.error == null)
                   Positioned(
-                    left: 12,
-                    right: 12,
-                    top: 10,
+                    left: Space.md,
+                    right: Space.md,
+                    top: Space.md,
                     child: IgnorePointer(
                       child: Center(
                         child: Container(
                           constraints: const BoxConstraints(maxWidth: 640),
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                           decoration: BoxDecoration(
-                            color: const Color(0xE6352A12),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: Colors.amber.withValues(alpha: 0.6)),
+                            color: AppColors.overlay,
+                            borderRadius: BorderRadius.circular(Radii.lg),
                           ),
-                          child: Row(children: [
-                            const Icon(Icons.touch_app_outlined, color: Colors.amber, size: 20),
-                            const SizedBox(width: 10),
-                            Expanded(child: Text(s.inputProblem!, style: const TextStyle(fontSize: 13))),
-                          ]),
+                          child: Callout(icon: Icons.touch_app_outlined, tone: Tone.warning, title: s.inputProblem!),
                         ),
                       ),
                     ),
@@ -938,19 +1030,34 @@ class _SessionViewState extends State<SessionView> {
                   Positioned.fill(
                     child: IgnorePointer(
                       child: Container(
-                        color: const Color(0x664F46E5),
+                        margin: const EdgeInsets.all(Space.md),
+                        decoration: BoxDecoration(
+                          color: const Color(0xD90B0D12),
+                          borderRadius: BorderRadius.circular(Radii.lg),
+                          border: Border.all(color: AppColors.accent, width: 1.5),
+                        ),
                         alignment: Alignment.center,
-                        child: Text('Drop to send to ${s.peer.name}',
-                            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          const IconTile(Icons.file_download_done_outlined, size: 56),
+                          const SizedBox(height: Space.md),
+                          Text('Drop to send to ${s.peer.name}', style: Theme.of(context).textTheme.titleMedium),
+                        ]),
                       ),
                     ),
                   ),
                 if (widget.compact)
                   Positioned(
-                    left: 8,
-                    top: 6,
-                    child: Text('${s.peer.name}  ${s.statsLine}',
-                        style: const TextStyle(fontSize: 11.5, color: Colors.white70, shadows: [Shadow(blurRadius: 3)])),
+                    left: Space.sm,
+                    top: Space.sm,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(color: AppColors.scrim, borderRadius: BorderRadius.circular(999)),
+                      child: Text('${s.peer.name}   ${s.statsLine}',
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelMedium
+                              ?.copyWith(color: AppColors.text, fontFeatures: tabular)),
+                    ),
                   ),
               ]),
             ),
@@ -960,49 +1067,65 @@ class _SessionViewState extends State<SessionView> {
     );
   }
 
-  Widget _overlay() {
+  /// Connecting, waiting or failed: over the whole view, or [inPhone] on the phone's own screen.
+  Widget _overlay({bool inPhone = false}) {
+    final t = Theme.of(context).textTheme;
     final err = s.error;
+    final small = inPhone || widget.compact;
     return Container(
-      color: const Color(0xCC0B0C10),
       alignment: Alignment.center,
-      padding: const EdgeInsets.all(24),
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        if (err == null) const SizedBox(width: 30, height: 30, child: CircularProgressIndicator(strokeWidth: 2.5)),
-        if (err != null) const Icon(Icons.link_off, size: 40, color: Colors.redAccent),
-        const SizedBox(height: 14),
-        Text(err ?? s.status ?? '', textAlign: TextAlign.center, style: const TextStyle(fontSize: 14.5)),
-        if (err != null) ...[
-          const SizedBox(height: 6),
-          const Text('Retrying automatically…', style: TextStyle(color: Colors.white38, fontSize: 12)),
-          const SizedBox(height: 12),
-          FilledButton.tonal(onPressed: s.retryNow, child: const Text('Retry now')),
-        ],
-      ]),
+      decoration: inPhone
+          ? BoxDecoration(color: const Color(0xF00A0C12), borderRadius: BorderRadius.circular(_corner))
+          : BoxDecoration(color: AppColors.bg.withValues(alpha: 0.92)),
+      child: SingleChildScrollView(
+        padding: EdgeInsets.all(inPhone ? Space.lg : Space.xl),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            IconTile(
+              err != null ? Icons.link_off : platformIcon(s.peer.platform),
+              tone: err != null ? Tone.danger : Tone.accent,
+              size: small ? 44 : 56,
+            ),
+            const SizedBox(height: Space.lg),
+            if (inPhone) ...[
+              Text(s.peer.name, textAlign: TextAlign.center, style: t.titleSmall),
+              const SizedBox(height: Space.xs),
+            ],
+            Text(err ?? s.status ?? '', textAlign: TextAlign.center, style: inPhone ? t.bodyMedium : t.titleMedium),
+            const SizedBox(height: Space.md),
+            if (err == null) SizedBox(width: small ? 110 : 160, child: const LinearProgressIndicator(minHeight: 3)),
+            if (err != null) ...[
+              Text('Retrying automatically…', style: t.bodySmall),
+              const SizedBox(height: Space.lg),
+              FilledButton.tonal(onPressed: s.retryNow, child: const Text('Retry now')),
+            ],
+          ]),
+        ),
+      ),
     );
   }
 
   Widget _phoneBar() {
-    Widget b(IconData icon, String tip, VoidCallback onTap, {bool on = false}) => IconButton(
-          tooltip: tip,
-          isSelected: on,
-          icon: Icon(icon, size: 20),
-          onPressed: onTap,
+    Widget b(IconData icon, String tip, VoidCallback onTap, {bool on = false}) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: ToolbarButton(icon: icon, tooltip: tip, onPressed: onTap, active: on),
         );
     return Container(
-      width: 52,
+      width: 56,
       decoration: const BoxDecoration(
-        color: Color(0xFF15161B),
-        border: Border(left: BorderSide(color: Color(0xFF23252E))),
+        color: AppColors.surface,
+        border: Border(left: BorderSide(color: AppColors.border)),
       ),
       child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(vertical: Space.sm),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const SizedBox(height: 6),
           b(Icons.arrow_back, 'Back (right click / Esc)', () => s.action('back')),
           b(Icons.circle_outlined, 'Home (middle click)', () => s.action('home')),
           b(Icons.crop_square, 'Recent apps', () => s.action('recents')),
           b(Icons.notifications_none, 'Notifications', () => s.action('notifications')),
           b(Icons.tune, 'Quick settings', () => s.action('quicksettings')),
-          const Divider(height: 10, indent: 10, endIndent: 10),
+          const ToolbarDivider(axis: Axis.vertical),
           b(Icons.volume_up_outlined, 'Volume up', () => s.action('volup')),
           b(Icons.volume_down_outlined, 'Volume down', () => s.action('voldown')),
           b(Icons.power_settings_new, 'Power button', () => s.action('power')),
@@ -1013,7 +1136,8 @@ class _SessionViewState extends State<SessionView> {
             b(Icons.screen_rotation_alt, 'Rotate', () => s.action('rotate')),
           ],
           b(Icons.screenshot_monitor, 'Screenshot (on the phone)', () => s.action('screenshot')),
-          const Divider(height: 10, indent: 10, endIndent: 10),
+          b(Icons.notifications_active_outlined, 'Ring it: 20 s at full volume, even on silent', () => s.send('RING:on')),
+          const ToolbarDivider(axis: Axis.vertical),
           b(Icons.content_paste_go, 'Send this PC’s clipboard', () => s.pushClipboard(force: true)),
           b(Icons.folder_open, 'Files', _openFiles),
           _qualityMenu(),
@@ -1026,7 +1150,7 @@ class _SessionViewState extends State<SessionView> {
     final ui = AppState.instance.ui;
     return PopupMenuButton<String>(
       tooltip: 'Picture quality',
-      icon: const Icon(Icons.high_quality_outlined, size: 20),
+      icon: const Icon(Icons.high_quality_outlined, size: 20, color: AppColors.text),
       onSelected: (v) async {
         final app = AppState.instance;
         switch (v) {

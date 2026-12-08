@@ -11,7 +11,10 @@ import 'package:flutter/services.dart';
 import '../../app_state.dart';
 import '../../core/constants.dart';
 import '../../platform/android_bridge.dart';
+import '../components.dart';
 import '../files_screen.dart';
+import '../theme.dart';
+import '../widgets.dart';
 import 'channels.dart';
 import 'cursor.dart';
 import 'keyboard.dart';
@@ -267,7 +270,7 @@ class _RemoteScreenState extends State<RemoteScreen>
       s.codec = 'jpeg';
       unawaited(app.saveUi());
     }
-    _snack(phone ? '$why – switched to compatibility mode (More)' : '$why – using compatibility (JPEG) mode');
+    _snack(phone ? '$why – switched to compatibility mode (More → Picture)' : '$why – using compatibility (JPEG) mode');
     try {
       await _startVideo('jpeg');
     } catch (e) {
@@ -782,10 +785,10 @@ class _RemoteScreenState extends State<RemoteScreen>
                 ),
               ),
             ),
-            if (s.showStats && _status == null) Positioned(left: 8, top: 8, child: _buildStats()),
-            Positioned(right: 8, top: 8, child: SafeArea(child: _buildToolbar())),
+            if (s.showStats && _status == null) Positioned(left: 10, top: 10, child: SafeArea(child: _buildStats())),
+            Positioned(right: 10, top: 10, child: SafeArea(child: _buildToolbar())),
             if (!pcHost && _status == null && !_pcKeyboard && !_kbFocus.hasFocus)
-              Positioned(left: 0, right: 0, bottom: 10, child: Center(child: _phoneNav())),
+              Positioned(left: 0, right: 0, bottom: 12, child: SafeArea(child: Center(child: _phoneNav()))),
             if (_kbFocus.hasFocus) Positioned(left: 0, right: 0, bottom: insets, child: _buildKeyBar()),
             if (_pcKeyboard)
               Positioned(
@@ -801,11 +804,20 @@ class _RemoteScreenState extends State<RemoteScreen>
               Positioned.fill(
                 child: IgnorePointer(
                   child: Center(
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      const CircularProgressIndicator(),
-                      const SizedBox(height: 14),
-                      Text(_videoNote ?? 'Waiting for video…', textAlign: TextAlign.center),
-                    ]),
+                    child: Container(
+                      constraints: const BoxConstraints(maxWidth: 360),
+                      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                      decoration: BoxDecoration(
+                        color: AppColors.scrim,
+                        borderRadius: BorderRadius.circular(Radii.lg),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        const SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 2.5)),
+                        const SizedBox(height: 12),
+                        Text(_videoNote ?? 'Waiting for the picture…', textAlign: TextAlign.center),
+                      ]),
+                    ),
                   ),
                 ),
               ),
@@ -867,103 +879,139 @@ class _RemoteScreenState extends State<RemoteScreen>
     });
   }
 
+  String get _routeLabel => NetRoute.values.where((r) => r.name == _route).map((r) => r.title).firstOrNull ?? 'Connected';
+
   Widget _buildStats() {
+    final t = Theme.of(context).textTheme;
     final codec = _codec == 'h264' ? 'H.264' : 'JPEG';
+    final lat = _videoRttMs >= 0 ? _videoRttMs : _rttMs.round();
+    final tone = lat <= 0 ? Tone.neutral : (lat < 120 ? Tone.success : (lat < 250 ? Tone.warning : Tone.danger));
+    final style = t.bodySmall?.copyWith(color: AppColors.text, fontSize: 11.5, height: 1.45, fontFeatures: tabular);
+    final faint = style?.copyWith(color: AppColors.textMuted);
     return IgnorePointer(
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(6)),
-        child: Text(
-          '$codec ${_videoSize.width.toInt()}×${_videoSize.height.toInt()} · ${_fps.toStringAsFixed(0)} fps · '
-          '${(_kbps / 1000).toStringAsFixed(1)} Mbps · $_route\n'
-          'input ${_rttMs.toStringAsFixed(0)} ms · video ${_videoRttMs < 0 ? '–' : '$_videoRttMs ms'}'
-          '${_baseMs < 0 ? '' : ' (base $_baseMs)'} · sending ${(_rateKbps / 1000).toStringAsFixed(1)} Mbps'
-          '${_skipped > 0 ? ' · $_skipped% skipped' : ''}\n'
-          '${_route == 'remote' ? '${app.remote?.pathOf(widget.peer.id) ?? 'finding the network path…'}\n' : ''}'
-          '${_encoder.isEmpty ? '' : 'enc $_encoder  '}${_decoder.isEmpty ? '' : 'dec $_decoder'}',
-          style: const TextStyle(fontSize: 11, color: Colors.white, fontFeatures: [ui.FontFeature.tabularFigures()]),
+        padding: const EdgeInsets.fromLTRB(10, 7, 12, 8),
+        decoration: BoxDecoration(
+          color: AppColors.scrim,
+          borderRadius: BorderRadius.circular(Radii.md),
+          border: Border.all(color: AppColors.border),
         ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            StatusDot(tone, size: 7),
+            const SizedBox(width: 6),
+            Text('${lat <= 0 ? '–' : lat} ms', style: style?.copyWith(fontWeight: FontWeight.w700)),
+            Text('  ·  ${_fps.toStringAsFixed(0)} fps  ·  ${(_kbps / 1000).toStringAsFixed(1)} Mbps  ·  $_routeLabel',
+                style: style),
+          ]),
+          Text(
+              '$codec ${_videoSize.width.toInt()}×${_videoSize.height.toInt()} · sending '
+              '${(_rateKbps / 1000).toStringAsFixed(1)} Mbps${_skipped > 0 ? ' · $_skipped% held back' : ''}',
+              style: faint),
+          Text(
+              'input ${_rttMs.toStringAsFixed(0)} ms · video ${_videoRttMs < 0 ? '–' : '$_videoRttMs ms'}'
+              '${_baseMs < 0 ? '' : ' (base $_baseMs)'}',
+              style: faint),
+          if (_route == 'remote') Text(app.remote?.pathOf(widget.peer.id) ?? 'finding the network path…', style: faint),
+          if (_encoder.isNotEmpty || _decoder.isNotEmpty)
+            Text('${_encoder.isEmpty ? '' : 'enc $_encoder  '}${_decoder.isEmpty ? '' : 'dec $_decoder'}', style: faint),
+        ]),
       ),
     );
   }
-
-  Widget _tb(IconData icon, String tip, VoidCallback onTap, {bool active = false}) => IconButton(
-        tooltip: tip,
-        visualDensity: VisualDensity.compact,
-        onPressed: onTap,
-        icon: Icon(icon, size: 20, color: active ? const Color(0xFF818CF8) : Colors.white),
-      );
 
   Widget _buildToolbar() {
     final trackpad = _touch.mode == TouchMode.trackpad;
-    return Container(
-      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.55), borderRadius: BorderRadius.circular(24)),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (_toolbarOpen) ...[
-            if (pcHost)
-              _tb(trackpad ? Icons.mouse_outlined : Icons.touch_app_outlined,
-                  trackpad ? 'Trackpad mode (tap for touch mode)' : 'Touch mode (tap for trackpad mode)', () {
-                setState(() => _touch.mode = trackpad ? TouchMode.direct : TouchMode.trackpad);
-                s.touchMode = _touch.mode == TouchMode.trackpad ? 'trackpad' : 'direct';
-                app.saveUi();
-                _snack(_touch.mode == TouchMode.trackpad
-                    ? 'Trackpad: drag = move · tap = click · 2 fingers = right click / scroll · long-press = drag'
-                    : 'Touch: tap where you want to click · drag = drag · long-press = right click');
-              }),
-            _tb(Icons.keyboard_alt_outlined, 'PC keyboard', () {
-              _kbFocus.unfocus();
-              setState(() => _pcKeyboard = !_pcKeyboard);
-            }, active: _pcKeyboard),
-            _tb(Icons.text_fields, 'Type text (phone keyboard)', _toggleTextKeyboard, active: _kbFocus.hasFocus),
-            _tb(Icons.tune, 'More', _openMenu),
-            _tb(Icons.close, 'Disconnect', () => Navigator.pop(context)),
-          ],
-          _tb(_toolbarOpen ? Icons.chevron_right : Icons.chevron_left, 'Toolbar',
-              () => setState(() => _toolbarOpen = !_toolbarOpen)),
-        ],
+    return FloatingToolbar(children: [
+      if (_toolbarOpen) ...[
+        if (pcHost)
+          ToolbarButton(
+            icon: trackpad ? Icons.mouse_outlined : Icons.touch_app_outlined,
+            tooltip: trackpad ? 'Trackpad mode (tap for touch mode)' : 'Touch mode (tap for trackpad mode)',
+            onPressed: () {
+              setState(() => _touch.mode = trackpad ? TouchMode.direct : TouchMode.trackpad);
+              s.touchMode = _touch.mode == TouchMode.trackpad ? 'trackpad' : 'direct';
+              app.saveUi();
+              _snack(_touch.mode == TouchMode.trackpad
+                  ? 'Trackpad: drag = move · tap = click · 2 fingers = right click / scroll · long-press = drag'
+                  : 'Touch: tap where you want to click · drag = drag · long-press = right click');
+            },
+          ),
+        ToolbarButton(
+          icon: Icons.keyboard_alt_outlined,
+          tooltip: 'PC keyboard',
+          active: _pcKeyboard,
+          onPressed: () {
+            _kbFocus.unfocus();
+            setState(() => _pcKeyboard = !_pcKeyboard);
+          },
+        ),
+        ToolbarButton(
+          icon: Icons.text_fields,
+          tooltip: 'Type text (phone keyboard)',
+          active: _kbFocus.hasFocus,
+          onPressed: _toggleTextKeyboard,
+        ),
+        ToolbarButton(icon: Icons.tune, tooltip: 'More', onPressed: _openMenu),
+        const ToolbarDivider(),
+        ToolbarButton(icon: Icons.close, tooltip: 'Disconnect', onPressed: () => Navigator.pop(context)),
+      ],
+      ToolbarButton(
+        icon: _toolbarOpen ? Icons.chevron_right : Icons.chevron_left,
+        tooltip: _toolbarOpen ? 'Hide toolbar' : 'Show toolbar',
+        onPressed: () => setState(() => _toolbarOpen = !_toolbarOpen),
       ),
-    );
+    ]);
   }
 
   Widget _phoneNav() {
-    Widget b(IconData i, String action, String tip) => IconButton(
+    Widget b(IconData i, String action, String tip) => ToolbarButton(
+          icon: i,
           tooltip: tip,
-          icon: Icon(i, color: Colors.white70, size: 22),
           onPressed: () {
             if (s.haptics) HapticFeedback.selectionClick();
             _send('ACTION:$action');
           },
         );
-    return Container(
-      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.5), borderRadius: BorderRadius.circular(24)),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        b(Icons.arrow_back_ios_new, 'back', 'Back'),
-        b(Icons.circle_outlined, 'home', 'Home'),
-        b(Icons.crop_square, 'recents', 'Recent apps'),
-      ]),
-    );
+    return FloatingToolbar(children: [
+      b(Icons.arrow_back_ios_new, 'back', 'Back'),
+      b(Icons.circle_outlined, 'home', 'Home'),
+      b(Icons.crop_square, 'recents', 'Recent apps'),
+    ]);
   }
 
   Widget _buildKeyBar() {
+    final t = Theme.of(context).textTheme;
     Widget k(String label, String key) => Padding(
           padding: const EdgeInsets.symmetric(horizontal: 3),
-          child: ActionChip(
-            label: Text(label),
-            visualDensity: VisualDensity.compact,
-            onPressed: () {
-              if (s.haptics) HapticFeedback.selectionClick();
-              _send('KEY:$key');
-            },
+          child: Material(
+            color: AppColors.field,
+            borderRadius: BorderRadius.circular(Radii.sm),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(Radii.sm),
+              onTap: () {
+                if (s.haptics) HapticFeedback.selectionClick();
+                _send('KEY:$key');
+              },
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 44),
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                alignment: Alignment.center,
+                child: Text(label, style: t.labelMedium?.copyWith(color: AppColors.text, fontWeight: FontWeight.w600)),
+              ),
+            ),
           ),
         );
     return Container(
-      color: const Color(0xEE16171C),
-      height: 46,
+      height: 48,
+      decoration: const BoxDecoration(
+        color: AppColors.surface,
+        border: Border(top: BorderSide(color: AppColors.border)),
+      ),
       child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
         children: [
           k('Esc', 'esc'),
           k('Tab', 'tab'),
@@ -985,27 +1033,35 @@ class _RemoteScreenState extends State<RemoteScreen>
   }
 
   Widget _buildStatus() {
+    final t = Theme.of(context).textTheme;
     final retrying = _failed && _retry?.isActive == true;
     return Container(
-      color: Colors.black87,
+      color: AppColors.bg.withValues(alpha: 0.96),
       alignment: Alignment.center,
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (!_failed || retrying) const CircularProgressIndicator(),
-          if (_failed && !retrying) const Icon(Icons.link_off, size: 48, color: Colors.redAccent),
-          const SizedBox(height: 16),
-          Text(_status ?? '', textAlign: TextAlign.center, style: const TextStyle(fontSize: 15)),
+      padding: const EdgeInsets.all(Space.xl),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          IconTile(
+            _failed ? Icons.link_off : platformIcon(widget.peer.platform),
+            tone: _failed ? Tone.danger : Tone.accent,
+            size: 56,
+          ),
+          const SizedBox(height: Space.lg),
+          Text(_status ?? '', textAlign: TextAlign.center, style: t.titleMedium),
+          if (!_failed || retrying) ...[
+            const SizedBox(height: Space.lg),
+            const SizedBox(width: 160, child: LinearProgressIndicator(minHeight: 3)),
+          ],
           if (retrying) ...[
-            const SizedBox(height: 6),
-            const Text('Retrying automatically…', style: TextStyle(color: Colors.white54)),
+            const SizedBox(height: Space.sm),
+            Text('Retrying automatically…', style: t.bodySmall),
           ],
           if (_failed) ...[
-            const SizedBox(height: 20),
+            const SizedBox(height: Space.xl),
             Row(mainAxisSize: MainAxisSize.min, children: [
               OutlinedButton(onPressed: () => Navigator.pop(context), child: const Text('Back')),
-              const SizedBox(width: 12),
+              const SizedBox(width: Space.md),
               FilledButton(
                 onPressed: () {
                   _attempt = 0;
@@ -1015,7 +1071,7 @@ class _RemoteScreenState extends State<RemoteScreen>
               ),
             ]),
           ],
-        ],
+        ]),
       ),
     );
   }
@@ -1026,8 +1082,7 @@ class _RemoteScreenState extends State<RemoteScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF15161B),
-      constraints: const BoxConstraints(maxWidth: 720),
+      constraints: const BoxConstraints(maxWidth: 760),
       builder: (ctx) => DraggableScrollableSheet(
         expand: false,
         initialChildSize: 0.7,
@@ -1043,6 +1098,7 @@ class _RemoteScreenState extends State<RemoteScreen>
             }
           }
 
+          final t = Theme.of(ctx).textTheme;
           final actions = pcHost
               ? const [
                   ('Start', Icons.window, 'start'),
@@ -1063,136 +1119,181 @@ class _RemoteScreenState extends State<RemoteScreen>
                   ('Back', Icons.arrow_back, 'back'),
                   ('Home', Icons.home_outlined, 'home'),
                   ('Recents', Icons.crop_square, 'recents'),
-                  ('Notifications', Icons.notifications_none, 'notifications'),
-                  ('Quick settings', Icons.tune, 'quicksettings'),
-                  ('Power menu', Icons.power_settings_new, 'power'),
+                  ('Alerts', Icons.notifications_none, 'notifications'),
+                  ('Quick set.', Icons.tune, 'quicksettings'),
+                  ('Power', Icons.power_settings_new, 'power'),
                   ('Lock', Icons.lock_outline, 'lock'),
                   ('Screenshot', Icons.screenshot, 'screenshot'),
                   ('Vol −', Icons.volume_down, 'voldown'),
                   ('Vol +', Icons.volume_up, 'volup'),
                 ];
+          Widget tile(String label, IconData icon, VoidCallback onTap) => SizedBox(
+                width: 82,
+                child: Material(
+                  color: AppColors.field,
+                  borderRadius: BorderRadius.circular(Radii.md),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(Radii.md),
+                    onTap: onTap,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(icon, size: 22, color: AppColors.text),
+                        const SizedBox(height: 6),
+                        Text(label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: t.labelMedium?.copyWith(color: AppColors.textMuted)),
+                      ]),
+                    ),
+                  ),
+                ),
+              );
+          const gap = SizedBox(height: Space.xl);
           return ListView(
             controller: scroll,
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+            padding: const EdgeInsets.fromLTRB(Space.lg, 0, Space.lg, Space.xl),
             children: [
-              Center(
-                child: Container(
-                    width: 36, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2))),
-              ),
-              const SizedBox(height: 12),
-              Text(widget.peer.name, style: Theme.of(ctx).textTheme.titleLarge),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final (label, icon, action) in actions)
-                    ActionChip(
-                      avatar: Icon(icon, size: 18),
-                      label: Text(label),
-                      onPressed: () => _send('ACTION:$action'),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Wrap(spacing: 8, children: [
-                ActionChip(
-                  avatar: const Icon(Icons.folder_copy_outlined, size: 18),
+              Row(children: [
+                IconTile(platformIcon(widget.peer.platform), size: 44),
+                const SizedBox(width: Space.md),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(widget.peer.name, style: t.titleLarge, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 5),
+                    Wrap(spacing: 6, runSpacing: 4, children: [
+                      StatusPill(_routeLabel, tone: Tone.success),
+                      StatusPill('${_codec == 'h264' ? 'H.264' : 'JPEG'} · ${_fps.round()} fps'),
+                    ]),
+                  ]),
+                ),
+              ]),
+              gap,
+              const SectionLabel('Quick actions'),
+              Wrap(spacing: Space.sm, runSpacing: Space.sm, children: [
+                for (final (label, icon, action) in actions) tile(label, icon, () => _send('ACTION:$action')),
+                // "find my phone": 20 s at full volume, even on silent
+                if (!pcHost) tile('Ring', Icons.notifications_active_outlined, () => _send('RING:on')),
+              ]),
+              const SizedBox(height: Space.md),
+              Wrap(spacing: Space.sm, runSpacing: Space.sm, children: [
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.folder_copy_outlined, size: 18),
                   label: const Text('Files'),
                   onPressed: () {
                     Navigator.pop(ctx);
                     Navigator.push(context, MaterialPageRoute(builder: (_) => FilesScreen(peer: widget.peer)));
                   },
                 ),
-                ActionChip(
-                  avatar: const Icon(Icons.content_paste_go, size: 18),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.content_paste_go, size: 18),
                   label: const Text('Send clipboard'),
                   onPressed: () => _pushClipboard(force: true),
                 ),
                 if (_zoom > 1.001)
-                  ActionChip(
-                    avatar: const Icon(Icons.zoom_out_map, size: 18),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.zoom_out_map, size: 18),
                     label: const Text('Reset zoom'),
                     onPressed: () => _setView(1, Offset.zero),
                   ),
               ]),
-              const Divider(height: 28),
-              _section(ctx, 'Picture'),
-              SegmentedButton<int>(
-                segments: const [
-                  ButtonSegment(value: 720, label: Text('720p')),
-                  ButtonSegment(value: 1080, label: Text('1080p')),
-                  ButtonSegment(value: 1440, label: Text('1440p')),
-                  ButtonSegment(value: 4320, label: Text('Native')),
-                ],
-                selected: {s.maxHeight},
-                onSelectionChanged: (v) => upd(() => s.maxHeight = v.first, quality: true),
-              ),
-              _slider(ctx, 'Frame rate', '${s.fps} fps', s.fps.toDouble(), 24, 144, 20,
-                  (v) => upd(() => s.fps = v.round(), quality: true)),
-              _slider(ctx, 'Quality (bitrate)', '${s.bitrateMbps.toStringAsFixed(0)} Mbps', s.bitrateMbps, 2, 50, 48,
-                  (v) => upd(() => s.bitrateMbps = v.roundToDouble(), quality: true)),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Compatibility mode (JPEG)'),
-                subtitle: const Text('Use only if the picture stays black'),
-                value: s.codec == 'jpeg',
-                onChanged: (v) => upd(() => s.codec = v ? 'jpeg' : 'h264', codec: true),
-              ),
-              if (pcHost) ...[
-                const Divider(height: 28),
-                _section(ctx, 'Pointer & touch'),
-                _slider(ctx, 'Cursor speed', '${s.pointerSpeed.toStringAsFixed(1)}×', s.pointerSpeed, 0.3, 4, 37,
-                    (v) => upd(() => s.pointerSpeed = (v * 10).roundToDouble() / 10)),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Pointer acceleration'),
-                  subtitle: const Text('Fast swipes travel further'),
-                  value: s.pointerAccel,
-                  onChanged: (v) => upd(() => s.pointerAccel = v),
+              gap,
+              SettingsGroup(title: 'Picture', children: [
+                SettingsTile(
+                  title: 'Resolution',
+                  below: SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<int>(
+                      showSelectedIcon: false,
+                      segments: const [
+                        ButtonSegment(value: 720, label: Text('720p')),
+                        ButtonSegment(value: 1080, label: Text('1080p')),
+                        ButtonSegment(value: 1440, label: Text('1440p')),
+                        ButtonSegment(value: 4320, label: Text('Native')),
+                      ],
+                      selected: {s.maxHeight},
+                      onSelectionChanged: (v) => upd(() => s.maxHeight = v.first, quality: true),
+                    ),
+                  ),
                 ),
-              ],
-              _slider(ctx, 'Scroll speed', '${s.scrollSpeed.toStringAsFixed(1)}×', s.scrollSpeed, 0.3, 3, 27,
-                  (v) => upd(() => s.scrollSpeed = (v * 10).roundToDouble() / 10)),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Natural scrolling'),
-                value: s.naturalScroll,
-                onChanged: (v) => upd(() => s.naturalScroll = v),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Vibrate on keys and long-press'),
-                value: s.haptics,
-                onChanged: (v) => upd(() => s.haptics = v),
-              ),
-              const Divider(height: 28),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Show stats (fps, bitrate, latency)'),
-                value: s.showStats,
-                onChanged: (v) => upd(() => s.showStats = v),
-              ),
+                SettingsSlider(
+                  title: 'Frame rate',
+                  valueLabel: '${s.fps} fps',
+                  value: s.fps.toDouble(),
+                  min: 24,
+                  max: 144,
+                  divisions: 20,
+                  onChanged: (v) => upd(() => s.fps = v.round(), quality: true),
+                ),
+                SettingsSlider(
+                  title: 'Quality limit',
+                  valueLabel: '${s.bitrateMbps.toStringAsFixed(0)} Mbps',
+                  value: s.bitrateMbps,
+                  min: 2,
+                  max: 50,
+                  divisions: 48,
+                  onChanged: (v) => upd(() => s.bitrateMbps = v.roundToDouble(), quality: true),
+                ),
+                SettingsSwitch(
+                  title: 'Compatibility mode (JPEG)',
+                  subtitle: 'Only if the picture stays black',
+                  value: s.codec == 'jpeg',
+                  onChanged: (v) => upd(() => s.codec = v ? 'jpeg' : 'h264', codec: true),
+                ),
+              ]),
+              gap,
+              SettingsGroup(title: pcHost ? 'Pointer and scrolling' : 'Scrolling', children: [
+                if (pcHost) ...[
+                  SettingsSlider(
+                    title: 'Cursor speed',
+                    valueLabel: '${s.pointerSpeed.toStringAsFixed(1)}×',
+                    value: s.pointerSpeed,
+                    min: 0.3,
+                    max: 4,
+                    divisions: 37,
+                    onChanged: (v) => upd(() => s.pointerSpeed = (v * 10).roundToDouble() / 10),
+                  ),
+                  SettingsSwitch(
+                    title: 'Pointer acceleration',
+                    subtitle: 'Fast swipes travel further',
+                    value: s.pointerAccel,
+                    onChanged: (v) => upd(() => s.pointerAccel = v),
+                  ),
+                ],
+                SettingsSlider(
+                  title: 'Scroll speed',
+                  valueLabel: '${s.scrollSpeed.toStringAsFixed(1)}×',
+                  value: s.scrollSpeed,
+                  min: 0.3,
+                  max: 3,
+                  divisions: 27,
+                  onChanged: (v) => upd(() => s.scrollSpeed = (v * 10).roundToDouble() / 10),
+                ),
+                SettingsSwitch(
+                  title: 'Natural scrolling',
+                  value: s.naturalScroll,
+                  onChanged: (v) => upd(() => s.naturalScroll = v),
+                ),
+                SettingsSwitch(
+                  title: 'Vibrate on keys and long-press',
+                  value: s.haptics,
+                  onChanged: (v) => upd(() => s.haptics = v),
+                ),
+              ]),
+              gap,
+              SettingsGroup(children: [
+                SettingsSwitch(
+                  title: 'Show connection stats',
+                  subtitle: 'Latency, frame rate and bitrate over the picture',
+                  value: s.showStats,
+                  onChanged: (v) => upd(() => s.showStats = v),
+                ),
+              ]),
             ],
           );
         }),
       ),
-    );
-  }
-
-  Widget _section(BuildContext ctx, String t) => Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Text(t, style: Theme.of(ctx).textTheme.titleSmall?.copyWith(color: const Color(0xFF818CF8))),
-      );
-
-  Widget _slider(BuildContext ctx, String label, String value, double v, double min, double max, int div,
-      ValueChanged<double> onChanged) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [Expanded(child: Text(label)), Text(value, style: const TextStyle(color: Colors.white70))]),
-        Slider(value: v.clamp(min, max), min: min, max: max, divisions: div, onChanged: onChanged),
-      ]),
     );
   }
 }

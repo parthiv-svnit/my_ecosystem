@@ -7,8 +7,11 @@ import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'app_state.dart';
+import 'core/constants.dart';
+import 'ui/components.dart';
 import 'ui/home_screen.dart';
 import 'ui/pairing.dart';
+import 'ui/theme.dart';
 import 'ui/viewer/desktop_viewer.dart';
 import 'ui/widgets.dart';
 
@@ -25,7 +28,7 @@ Future<void> main(List<String> args) async {
       minimumSize: Size(420, 560),
       center: true,
       title: 'Ecosystem',
-      backgroundColor: Color(0xFF0F1115),
+      backgroundColor: AppColors.bg,
     );
     unawaited(windowManager.waitUntilReadyToShow(opts, () async {
       if (!startHidden) {
@@ -65,9 +68,10 @@ Future<void> _openAtStart(String who, List<String> args) async {
   }
   for (var i = 0; i < 40; i++) {
     final p = app.peers.where((p) => p.id == who || p.name.toLowerCase() == who.toLowerCase()).firstOrNull;
-    if (p != null && app.available(p.id)) {
-      navigatorKey.currentState?.push(MaterialPageRoute(builder: (_) => const DevicesScreen()));
-      navigatorKey.currentState?.push(MaterialPageRoute(builder: (_) => DesktopViewerScreen(peers: [p])));
+    final nav = navigatorKey.currentState;
+    if (p != null && nav != null && app.available(p.id)) {
+      HomeScreen.page.value = 0;
+      DesktopViewerScreen.show(nav, p);
       return;
     }
     await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -77,32 +81,18 @@ Future<void> _openAtStart(String who, List<String> args) async {
 class EcosystemApp extends StatelessWidget {
   const EcosystemApp({super.key});
 
+  static final _theme = buildAppTheme();
+
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFF6366F1),
-      brightness: Brightness.dark,
-      surface: const Color(0xFF0F1115),
-    );
     return MaterialApp(
       title: 'Ecosystem',
       debugShowCheckedModeBanner: false,
       navigatorKey: navigatorKey,
       scaffoldMessengerKey: messengerKey,
-      theme: ThemeData(
-        colorScheme: scheme,
-        useMaterial3: true,
-        scaffoldBackgroundColor: const Color(0xFF0F1115),
-        appBarTheme: const AppBarTheme(backgroundColor: Color(0xFF0F1115), surfaceTintColor: Colors.transparent),
-        cardTheme: CardThemeData(
-          color: const Color(0xFF1C1D24),
-          surfaceTintColor: Colors.transparent,
-          elevation: 0,
-          margin: EdgeInsets.zero,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        ),
-        snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
-      ),
+      theme: _theme,
+      darkTheme: _theme,
+      themeMode: ThemeMode.dark,
       home: const _Root(),
     );
   }
@@ -139,6 +129,7 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
       windowManager.addListener(this);
       trayManager.addListener(this);
       _setupTray();
+      app.addListener(_trayChanged);
     }
   }
 
@@ -150,6 +141,7 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
     if (Platform.isWindows) {
       windowManager.removeListener(this);
       trayManager.removeListener(this);
+      app.removeListener(_trayChanged);
     }
     super.dispose();
   }
@@ -158,12 +150,45 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
     try {
       await trayManager.setIcon('assets/tray.ico');
       await trayManager.setToolTip('Ecosystem');
-      await trayManager.setContextMenu(Menu(items: [
-        MenuItem(key: 'show', label: 'Open Ecosystem'),
-        MenuItem.separator(),
-        MenuItem(key: 'quit', label: 'Quit Ecosystem'),
-      ]));
     } catch (_) {}
+    _traySig = '';
+    _trayChanged();
+  }
+
+  String _traySig = '';
+
+  /// The tray menu lists the devices reachable right now: rebuilt when they change.
+  void _trayChanged() {
+    final route = app.selectedRoute;
+    final reachable = app.peers.where((p) => app.available(p.id)).toList();
+    final sig = '${route.name}|${reachable.map((p) => '${p.id}=${p.name}').join(',')}';
+    if (sig == _traySig) return;
+    _traySig = sig;
+    final menu = Menu(items: [
+      MenuItem(key: 'show', label: 'Open Ecosystem'),
+      MenuItem.separator(),
+      if (reachable.isEmpty)
+        MenuItem(label: 'No device reachable (${route.title})', disabled: true)
+      else
+        for (final p in reachable) MenuItem(key: 'connect:${p.id}', label: 'Connect to ${p.name}'),
+      MenuItem.submenu(
+        label: 'Connection: ${route.title}',
+        submenu: Menu(items: [
+          for (final r in const [NetRoute.wireless, NetRoute.wired, NetRoute.remote])
+            MenuItem.checkbox(key: 'route:${r.name}', label: '${r.title} (${r.means})', checked: r == route),
+        ]),
+      ),
+      MenuItem.separator(),
+      MenuItem(key: 'quit', label: 'Quit Ecosystem'),
+    ]);
+    final n = reachable.length;
+    unawaited(() async {
+      try {
+        await trayManager.setContextMenu(menu);
+        await trayManager.setToolTip(
+            n == 0 ? 'Ecosystem' : 'Ecosystem · $n device${n == 1 ? '' : 's'} reachable (${route.title})');
+      } catch (_) {}
+    }());
   }
 
   Future<void> _quit() async {
@@ -200,11 +225,29 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
 
   @override
   void onTrayMenuItemClick(MenuItem item) async {
-    if (item.key == 'show') {
+    final key = item.key ?? '';
+    if (key == 'show') {
       await windowManager.show();
       await windowManager.focus();
-    } else if (item.key == 'quit') {
+    } else if (key == 'quit') {
       await _quit();
+    } else if (key.startsWith('connect:')) {
+      final p = app.peers.where((p) => p.id == key.substring(8)).firstOrNull;
+      final nav = navigatorKey.currentState;
+      if (p == null || nav == null) return;
+      await windowManager.show();
+      await windowManager.focus();
+      HomeScreen.page.value = 0;
+      DesktopViewerScreen.show(nav, p);
+    } else if (key.startsWith('route:')) {
+      switch (key.substring(6)) {
+        case 'wireless':
+          app.chooseMode('local', localKind: 'wireless');
+        case 'wired':
+          app.chooseMode('local', localKind: 'wired');
+        case 'remote':
+          app.chooseMode('remote');
+      }
     }
   }
 
@@ -219,17 +262,27 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
     final id = await showModalBottomSheet<String>(
       context: ctx,
       builder: (c) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(title: Text('Send ${paths.length} file(s) to…', style: const TextStyle(fontWeight: FontWeight.w600))),
-          if (peers.isEmpty) const ListTile(title: Text('No paired devices yet — pair one first.')),
-          for (final p in peers)
-            ListTile(
-              leading: Icon(platformIcon(p.platform)),
-              title: Text(p.name),
-              subtitle: Text(app.available(p.id) ? 'Available' : 'Not reachable in the current mode'),
-              onTap: () => Navigator.pop(c, p.id),
-            ),
-        ]),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(Space.lg, 0, Space.lg, Space.lg),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text('Send ${paths.length} file(s) to…', style: Theme.of(c).textTheme.titleLarge),
+            const SizedBox(height: Space.md),
+            if (peers.isEmpty)
+              const EmptyState(icon: Icons.devices_other_outlined, title: 'No paired devices yet', message: 'Pair one first.')
+            else
+              SettingsGroup(children: [
+                for (final p in peers)
+                  SettingsTile(
+                    icon: platformIcon(p.platform),
+                    iconTone: app.available(p.id) ? Tone.accent : Tone.neutral,
+                    title: p.name,
+                    subtitle: app.available(p.id) ? 'Reachable now' : 'Not reachable on the current connection',
+                    trailing: const Icon(Icons.chevron_right, color: AppColors.textFaint),
+                    onTap: () => Navigator.pop(c, p.id),
+                  ),
+              ]),
+          ]),
+        ),
       ),
     );
     if (id == null) return;
@@ -248,27 +301,23 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
       builder: (context, _) {
         if (app.fatal != null) {
           return Scaffold(
-            body: Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  const Icon(Icons.error_outline, size: 48, color: Colors.orangeAccent),
-                  const SizedBox(height: 14),
-                  Text(app.fatal!, textAlign: TextAlign.center),
-                ]),
-              ),
+            body: EmptyState(
+              icon: Icons.error_outline,
+              tone: Tone.warning,
+              title: 'Ecosystem couldn’t start',
+              message: app.fatal!,
             ),
           );
         }
         if (!app.ready) {
-          return const Scaffold(
+          return Scaffold(
             body: Center(
               child: Column(mainAxisSize: MainAxisSize.min, children: [
-                Icon(Icons.hub_outlined, size: 56, color: accent),
-                SizedBox(height: 18),
-                CircularProgressIndicator(),
-                SizedBox(height: 14),
-                Text('Starting Ecosystem…'),
+                const BrandMark(size: 56, showName: false),
+                const SizedBox(height: Space.xl),
+                const SizedBox(width: 140, child: LinearProgressIndicator(minHeight: 3)),
+                const SizedBox(height: Space.lg),
+                Text('Starting Ecosystem…', style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: AppColors.textMuted)),
               ]),
             ),
           );

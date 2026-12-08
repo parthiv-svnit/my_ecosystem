@@ -1,260 +1,259 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../app_state.dart';
 import '../core/constants.dart';
 import '../platform/android_bridge.dart';
+import 'components.dart';
+import 'device_actions.dart';
 import 'files_screen.dart';
 import 'pairing.dart';
 import 'settings_screen.dart';
+import 'theme.dart';
 import 'transfers_screen.dart';
 import 'viewer/desktop_viewer.dart';
 import 'viewer/remote_screen.dart';
 import 'widgets.dart';
 
-/// Start: Local or Remote. Local then asks Wired or Wireless; then the devices.
+/// The app's frame: a sidebar on wide windows, a bottom bar on phones.
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
 
-  @override
-  Widget build(BuildContext context) {
-    final app = AppState.instance;
-    return ListenableBuilder(
-      listenable: app,
-      builder: (context, _) => Scaffold(
-        appBar: _appBar(context, title: const _Brand()),
-        body: _Centered(
-          children: [
-            const _ThisDevice(),
-            const SizedBox(height: 28),
-            Text('How do you want to connect?', style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 6),
-            const Text('Pick one: Local and Remote work separately.', style: TextStyle(color: Colors.white54)),
-            const SizedBox(height: 20),
-            _ChoiceCard(
-              icon: Icons.wifi_tethering,
-              title: 'Local',
-              subtitle: 'Same Wi-Fi / hotspot, or a USB cable. Fastest, lowest latency.',
-              hint: _localHint(app),
-              last: app.ui.mode == 'local',
-              onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const LocalChoiceScreen())),
-            ),
-            const SizedBox(height: 14),
-            _ChoiceCard(
-              icon: Icons.public,
-              title: 'Remote',
-              subtitle: 'Over the internet, from anywhere. Both devices just need internet.',
-              hint: _remoteHint(app),
-              hintOk: app.ui.remote.enabled,
-              last: app.ui.mode == 'remote',
-              onTap: () {
-                app.chooseMode('remote');
-                Navigator.push(context, MaterialPageRoute(builder: (_) => const DevicesScreen()));
-              },
-            ),
-            const SizedBox(height: 28),
-            Center(
-              child: TextButton.icon(
-                icon: const Icon(Icons.add_link),
-                label: const Text('Pair a new device'),
-                onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AddDeviceScreen())),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  static String _localHint(AppState app) {
-    final usb = app.peers.where((p) => app.isWired(p.id)).length;
-    final wifi = app.peers.where((p) => app.isWireless(p.id)).length;
-    final parts = [if (usb > 0) '$usb on USB', if (wifi > 0) '$wifi on this network'];
-    return parts.isEmpty ? '' : parts.join(' · ');
-  }
-
-  static String _remoteHint(AppState app) {
-    if (!app.ui.remote.enabled) return 'Turned off in Settings';
-    final online = app.peers.where((p) => app.isRemoteOnline(p.id)).length;
-    return online > 0 ? '$online online' : '';
-  }
-}
-
-/// Local: Wired or Wireless.
-class LocalChoiceScreen extends StatelessWidget {
-  const LocalChoiceScreen({super.key});
+  /// The page on show: 0 devices, 1 transfers, 2 settings. Anything may switch it.
+  static final page = ValueNotifier<int>(0);
 
   @override
   Widget build(BuildContext context) {
     final app = AppState.instance;
     return ListenableBuilder(
-      listenable: app,
+      listenable: Listenable.merge([app, page]),
       builder: (context, _) {
-        final usb = app.peers.where((p) => app.isWired(p.id)).map((p) => p.name).toList();
-        final wifi = app.peers.where((p) => app.isWireless(p.id)).map((p) => p.name).toList();
-        final String wiredHint;
-        if (app.platform == 'windows' && app.state['adb'] != true) {
-          wiredHint = 'Needs Android platform-tools (adb) on this PC';
-        } else {
-          wiredHint = usb.isEmpty ? 'Nothing plugged in right now' : 'Connected: ${usb.join(', ')}';
+        final current = page.value;
+        final running = app.transfers.values.where((t) => t['state'] == 'running').length;
+        final body = switch (current) {
+          1 => const TransfersScreen(embedded: true),
+          2 => const SettingsScreen(embedded: true),
+          _ => const DevicesScreen(),
+        };
+        // Back on Transfers or Settings goes to Devices first, as in other apps; keyboard shortcuts on PCs
+        Widget backToDevices(Widget child) => PopScope(
+              canPop: current == 0,
+              onPopInvokedWithResult: (didPop, _) {
+                if (!didPop) page.value = 0;
+              },
+              child: CallbackShortcuts(
+                bindings: {
+                  const SingleActivator(LogicalKeyboardKey.f5): app.refresh,
+                  const SingleActivator(LogicalKeyboardKey.keyR, control: true): app.refresh,
+                  const SingleActivator(LogicalKeyboardKey.keyN, control: true): () =>
+                      Navigator.push(context, MaterialPageRoute(builder: (_) => const AddDeviceScreen())),
+                  const SingleActivator(LogicalKeyboardKey.digit1, control: true): () => page.value = 0,
+                  const SingleActivator(LogicalKeyboardKey.digit2, control: true): () => page.value = 1,
+                  const SingleActivator(LogicalKeyboardKey.digit3, control: true): () => page.value = 2,
+                },
+                child: Focus(autofocus: true, child: child),
+              ),
+            );
+        if (MediaQuery.sizeOf(context).width >= 860) {
+          return backToDevices(Scaffold(
+            body: Row(children: [
+              _Sidebar(page: current, running: running),
+              const VerticalDivider(width: 1),
+              Expanded(child: body),
+            ]),
+          ));
         }
-        return Scaffold(
-          appBar: _appBar(context, title: const Text('Local')),
-          body: _Centered(children: [
-            Text('Wired or wireless?', style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 20),
-            _ChoiceCard(
-              icon: Icons.usb,
-              title: 'Wired (USB)',
-              subtitle: app.platform == 'windows'
-                  ? 'Phone on this PC’s cable (USB debugging on). Lowest latency, and it sets up direct access: no screen-share prompts, works with the phone’s screen off.'
-                  : 'This phone on a PC’s cable (USB debugging on). Lowest latency.',
-              hint: wiredHint,
-              hintOk: usb.isNotEmpty,
-              last: app.ui.mode == 'local' && app.ui.localKind == 'wired',
-              onTap: () {
-                app.chooseMode('local', localKind: 'wired');
-                Navigator.push(context, MaterialPageRoute(builder: (_) => const DevicesScreen()));
-              },
-            ),
-            const SizedBox(height: 14),
-            _ChoiceCard(
-              icon: Icons.wifi,
-              title: 'Wireless (Wi-Fi / hotspot)',
-              subtitle: 'Devices on the same Wi-Fi or hotspot. 5 GHz is best.',
-              hint: wifi.isEmpty ? 'Searching…' : 'Found: ${wifi.join(', ')}',
-              hintOk: wifi.isNotEmpty,
-              last: app.ui.mode == 'local' && app.ui.localKind == 'wireless',
-              onTap: () {
-                app.chooseMode('local', localKind: 'wireless');
-                Navigator.push(context, MaterialPageRoute(builder: (_) => const DevicesScreen()));
-              },
-            ),
-          ]),
-        );
+        return backToDevices(Scaffold(
+          body: body,
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: current,
+            onDestinationSelected: (i) => page.value = i,
+            destinations: [
+              const NavigationDestination(
+                  icon: Icon(Icons.devices_outlined), selectedIcon: Icon(Icons.devices), label: 'Devices'),
+              NavigationDestination(
+                icon: Badge(isLabelVisible: running > 0, label: Text('$running'), child: const Icon(Icons.swap_vert)),
+                label: 'Transfers',
+              ),
+              const NavigationDestination(
+                  icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings), label: 'Settings'),
+            ],
+          ),
+        ));
       },
     );
   }
 }
 
-PreferredSizeWidget _appBar(BuildContext context, {required Widget title, List<Widget> extra = const []}) {
-  final app = AppState.instance;
-  final running = app.transfers.values.where((t) => t['state'] == 'running').length;
-  return AppBar(
-    titleSpacing: Navigator.canPop(context) ? 0 : 16,
-    title: title,
-    actions: [
-      ...extra,
-      IconButton(
-        tooltip: 'Transfers',
-        icon: Badge(isLabelVisible: running > 0, label: Text('$running'), child: const Icon(Icons.swap_vert)),
-        onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const TransfersScreen())),
-      ),
-      IconButton(
-        tooltip: 'Settings',
-        icon: const Icon(Icons.settings_outlined),
-        onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SettingsScreen())),
-      ),
-      const SizedBox(width: 4),
-    ],
-  );
-}
-
-class _Brand extends StatelessWidget {
-  const _Brand();
+/// The app's mark: a tile and the name.
+class BrandMark extends StatelessWidget {
+  const BrandMark({super.key, this.size = 30, this.showName = true});
+  final double size;
+  final bool showName;
 
   @override
-  Widget build(BuildContext context) => const Row(children: [
-        Icon(Icons.hub_outlined, color: accent),
-        SizedBox(width: 10),
-        Text('Ecosystem', style: TextStyle(fontWeight: FontWeight.w600)),
+  Widget build(BuildContext context) => Row(mainAxisSize: MainAxisSize.min, children: [
+        Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(size * 0.28),
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF6366F1), Color(0xFF8B5CF6)],
+            ),
+          ),
+          child: Icon(Icons.hub_rounded, color: Colors.white, size: size * 0.6),
+        ),
+        if (showName) ...[
+          const SizedBox(width: 10),
+          Text('Ecosystem',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(fontSize: 16, fontWeight: FontWeight.w700)),
+        ],
       ]);
 }
 
-class _Centered extends StatelessWidget {
-  const _Centered({required this.children});
-  final List<Widget> children;
+class _Sidebar extends StatelessWidget {
+  const _Sidebar({required this.page, required this.running});
+  final int page;
+  final int running;
 
   @override
-  Widget build(BuildContext context) => Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 620),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(18, 12, 18, 32),
-            children: children,
-          ),
-        ),
-      );
+  Widget build(BuildContext context) {
+    void go(int i) => HomeScreen.page.value = i;
+    return Container(
+      width: 240,
+      color: AppColors.surface,
+      child: SafeArea(
+        right: false,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const Padding(padding: EdgeInsets.fromLTRB(20, 22, 20, 26), child: BrandMark()),
+          _NavItem(icon: Icons.devices_outlined, selectedIcon: Icons.devices, label: 'Devices', selected: page == 0, onTap: () => go(0)),
+          _NavItem(icon: Icons.swap_vert, label: 'Transfers', count: running, selected: page == 1, onTap: () => go(1)),
+          _NavItem(icon: Icons.settings_outlined, selectedIcon: Icons.settings, label: 'Settings', selected: page == 2, onTap: () => go(2)),
+          const Spacer(),
+          const Padding(padding: EdgeInsets.all(Space.md), child: _ThisDeviceCard()),
+        ]),
+      ),
+    );
+  }
 }
 
-class _ChoiceCard extends StatelessWidget {
-  const _ChoiceCard({
+class _NavItem extends StatelessWidget {
+  const _NavItem({
     required this.icon,
-    required this.title,
-    required this.subtitle,
+    required this.label,
+    required this.selected,
     required this.onTap,
-    this.hint = '',
-    this.hintOk = true,
-    this.last = false,
+    this.selectedIcon,
+    this.count = 0,
   });
-  final bool hintOk;
   final IconData icon;
-  final String title;
-  final String subtitle;
-  final String hint;
-  final bool last;
+  final IconData? selectedIcon;
+  final String label;
+  final bool selected;
   final VoidCallback onTap;
+  final int count;
 
   @override
-  Widget build(BuildContext context) => Card(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(color: last ? accent.withValues(alpha: 0.6) : Colors.transparent),
-        ),
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: Space.md, vertical: 2),
+      child: Material(
+        color: selected ? AppColors.accentSoft : Colors.transparent,
+        borderRadius: BorderRadius.circular(Radii.md),
         child: InkWell(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(Radii.md),
           onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.all(20),
+          child: SizedBox(
+            height: 42,
             child: Row(children: [
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(color: const Color(0xFF262840), borderRadius: BorderRadius.circular(16)),
-                child: Icon(icon, size: 30, color: accent),
-              ),
-              const SizedBox(width: 18),
+              const SizedBox(width: Space.md),
+              Icon(selected ? (selectedIcon ?? icon) : icon,
+                  size: 20, color: selected ? AppColors.accentBright : AppColors.textMuted),
+              const SizedBox(width: Space.md),
               Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Row(children: [
-                    Text(title, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w600)),
-                    if (last) ...[
-                      const SizedBox(width: 8),
-                      const Text('last used', style: TextStyle(color: accent, fontSize: 12)),
-                    ],
-                  ]),
-                  const SizedBox(height: 4),
-                  Text(subtitle, style: const TextStyle(color: Colors.white60, fontSize: 13.5)),
-                  if (hint.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(hint, style: TextStyle(color: hintOk ? Colors.greenAccent : Colors.white38, fontSize: 12.5)),
-                  ],
-                ]),
+                child: Text(label,
+                    style: t.labelLarge?.copyWith(
+                      color: selected ? AppColors.text : AppColors.textMuted,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    )),
               ),
-              const Icon(Icons.chevron_right, color: Colors.white38),
+              if (count > 0)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
+                  decoration: BoxDecoration(color: AppColors.accent, borderRadius: BorderRadius.circular(999)),
+                  child: Text('$count', style: t.labelMedium?.copyWith(color: Colors.white, fontWeight: FontWeight.w700)),
+                ),
+              const SizedBox(width: Space.md),
             ]),
           ),
         ),
-      );
+      ),
+    );
+  }
+}
+
+/// This device at a glance: its name and what others may do with it.
+class _ThisDeviceCard extends StatelessWidget {
+  const _ThisDeviceCard();
+
+  @override
+  Widget build(BuildContext context) =>
+      ListenableBuilder(listenable: AppState.instance, builder: (context, _) => _card(context));
+
+  Widget _card(BuildContext context) {
+    final app = AppState.instance;
+    final t = Theme.of(context).textTheme;
+    final ns = app.nodeSettings;
+    final remote = !app.ui.remote.enabled ? 'off' : (app.remote?.status ?? 'starting');
+    Widget line(Tone tone, String text) => Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(children: [
+            StatusDot(tone, size: 6),
+            const SizedBox(width: Space.sm),
+            Expanded(child: Text(text, style: t.bodySmall, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          ]),
+        );
+    return Container(
+      padding: const EdgeInsets.all(Space.md),
+      decoration: BoxDecoration(
+        color: AppColors.bg,
+        borderRadius: BorderRadius.circular(Radii.md),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('THIS DEVICE', style: t.labelSmall?.copyWith(color: AppColors.textFaint)),
+        const SizedBox(height: 6),
+        Row(children: [
+          Icon(platformIcon(app.platform), size: 16, color: AppColors.textMuted),
+          const SizedBox(width: Space.sm),
+          Expanded(child: Text(app.myName, style: t.titleSmall, maxLines: 1, overflow: TextOverflow.ellipsis)),
+        ]),
+        line(
+          switch (remote) { 'online' => Tone.success, 'off' => Tone.neutral, _ => Tone.warning },
+          switch (remote) { 'online' => 'Remote on: online', 'off' => 'Remote off', _ => 'Remote: connecting…' },
+        ),
+        line(ns['allowControl'] == true ? Tone.success : Tone.neutral,
+            ns['allowControl'] == true ? 'Others can control it' : 'Control off'),
+        line(ns['allowBrowse'] == true ? Tone.success : Tone.neutral,
+            ns['allowBrowse'] == true ? 'Files shared' : 'Files private'),
+      ]),
+    );
+  }
 }
 
 // =========================================================== devices ==
 
-/// Paired devices on the chosen route: multi-select, drop box, screens, files.
+/// Paired devices on the chosen connection: their screens, files and transfers.
 class DevicesScreen extends StatefulWidget {
   const DevicesScreen({super.key});
 
@@ -268,15 +267,13 @@ class _DevicesScreenState extends State<DevicesScreen> {
   @override
   void initState() {
     super.initState();
-    app.refresh();
+    // after this frame: refresh() tells its listeners at once, and they are being built now
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) app.refresh();
+    });
   }
 
-  String get _title => switch (app.selectedRoute) {
-        NetRoute.wired => 'Local · Wired',
-        NetRoute.wireless => 'Local · Wireless',
-        NetRoute.remote => 'Remote',
-      };
-
+  /// Ticked devices, or else every reachable one.
   List<PeerView> get _targets {
     final sel = app.peers.where((p) => app.selected.contains(p.id)).toList();
     if (sel.isNotEmpty) return sel;
@@ -287,7 +284,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
     final targets = _targets;
     if (paths.isEmpty) return;
     if (targets.isEmpty) {
-      showToast(context, 'No device is reachable here. Tick a device or pick another mode.');
+      showToast(context, 'No device is reachable on this connection. Pick a device or another connection.');
       return;
     }
     final n = await app.sendToMany(targets.map((p) => p.id), paths);
@@ -308,158 +305,304 @@ class _DevicesScreenState extends State<DevicesScreen> {
     Navigator.push(context, MaterialPageRoute(builder: (_) => DesktopViewerScreen(peers: sel)));
   }
 
+  void _pair() => Navigator.push(context, MaterialPageRoute(builder: (_) => const AddDeviceScreen()));
+
+  String _subtitle(List<PeerView> peers) {
+    if (peers.isEmpty) return 'Pair your phone and PC once — then they find each other.';
+    final ok = peers.where((p) => app.available(p.id)).length;
+    final how = switch (app.selectedRoute) {
+      NetRoute.wired => 'by USB',
+      NetRoute.wireless => 'on this network',
+      NetRoute.remote => 'over the internet',
+    };
+    return ok == 0 ? 'None of your ${peers.length} devices is reachable $how' : '$ok of ${peers.length} reachable $how';
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: app,
       builder: (context, _) {
         final peers = app.peers;
-        final wide = MediaQuery.of(context).size.width > 760;
+        final width = MediaQuery.sizeOf(context).width;
+        final phone = width < 600;
         final sel = app.selected.length;
-        return Scaffold(
-          appBar: _appBar(context, title: Text(_title), extra: [
+        final pad = phone ? Space.lg : Space.xxl;
+        final refreshing = app.refreshing;
+        final header = PageHeader(
+          title: 'Devices',
+          subtitle: Text(_subtitle(peers)),
+          actions: [
             IconButton(
-              tooltip: 'Check devices again',
-              icon: app.refreshing
+              tooltip: Plat.windows ? 'Check devices again (F5)' : 'Check devices again',
+              onPressed: app.refresh,
+              icon: refreshing
                   ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.refresh),
-              onPressed: app.refresh,
             ),
-          ]),
-          bottomNavigationBar: sel == 0
-              ? null
-              : _SelectionBar(
-                  count: sel,
-                  onSend: _pick,
-                  onScreens: Platform.isWindows ? _openScreens : null,
-                  onClear: () {
-                    app.selected.clear();
-                    setState(() {});
-                  },
-                ),
-          body: RefreshIndicator(
-            onRefresh: app.refresh,
-            child: ListView(
-              padding: EdgeInsets.symmetric(horizontal: wide ? 32 : 16, vertical: 8),
-              children: [
-                const _ModeHint(),
-                if (app.sessions.isNotEmpty) ...[const SizedBox(height: 10), const _SessionsBanner()],
-                if (Platform.isAndroid) const _AndroidSetupCard(),
-                const SizedBox(height: 12),
-                _DropBox(
-                  targets: _targets.map((p) => p.name).toList(),
-                  selected: sel > 0,
-                  onFiles: _sendTo,
-                  onPick: _pick,
-                ),
-                const SizedBox(height: 18),
-                Row(children: [
-                  Text('My devices', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-                  const SizedBox(width: 8),
-                  Text('${peers.length}', style: const TextStyle(color: Colors.white38)),
-                  const Spacer(),
-                  if (peers.length > 1)
-                    TextButton(
-                      onPressed: () {
-                        if (app.selected.length == peers.length) {
-                          app.selected.clear();
-                        } else {
-                          app.selected.addAll(peers.map((p) => p.id));
-                        }
-                        setState(() {});
-                      },
-                      child: Text(app.selected.length == peers.length ? 'Select none' : 'Select all'),
-                    ),
-                ]),
-                const SizedBox(height: 6),
-                if (peers.isEmpty)
-                  const _EmptyDevices()
-                else
-                  LayoutBuilder(builder: (context, c) {
-                    final cols = math.max(1, (c.maxWidth / 360).floor());
-                    final w = (c.maxWidth - (cols - 1) * 12) / cols;
-                    final sorted = [...peers]..sort((a, b) {
-                        final ra = app.available(a.id) ? 0 : 1, rb = app.available(b.id) ? 0 : 1;
-                        return ra != rb ? ra - rb : a.name.toLowerCase().compareTo(b.name.toLowerCase());
-                      });
-                    return Wrap(spacing: 12, runSpacing: 12, children: [
-                      for (final p in sorted) SizedBox(width: w, child: DeviceCard(peer: p)),
+            // Windows has the drop zone (with Browse...) for this
+            if (!Plat.windows)
+              IconButton(tooltip: 'Send files', onPressed: _pick, icon: const Icon(Icons.upload_file_outlined)),
+            if (phone)
+              IconButton(tooltip: 'Pair a device', onPressed: _pair, icon: const Icon(Icons.add_link))
+            else
+              Tooltip(
+                message: Plat.windows ? 'Pair a device (Ctrl+N)' : 'Pair a device',
+                child: FilledButton.icon(
+                    onPressed: _pair, icon: const Icon(Icons.add_link, size: 18), label: const Text('Pair device')),
+              ),
+          ],
+          bottom: const _RoutePicker(),
+        );
+        final list = RefreshIndicator(
+          onRefresh: app.refresh,
+          child: ListView(
+            padding: EdgeInsets.fromLTRB(pad, phone ? Space.md : 28, pad, sel > 0 ? 110 : 40),
+            children: [
+              header,
+              const _SessionsBanner(),
+              if (Plat.phone) const _AndroidSetupCard(),
+              if (Plat.windows) ...[
+                const SizedBox(height: Space.lg),
+                _DropZone(targets: _targets.map((p) => p.name).toList(), selected: sel > 0, onFiles: _sendTo, onPick: _pick),
+              ],
+              const SizedBox(height: Space.xl),
+              SectionLabel(
+                'My devices · ${peers.length}',
+                trailing: peers.length > 1
+                    ? TextButton(
+                        style: TextButton.styleFrom(minimumSize: const Size(0, 28), visualDensity: VisualDensity.compact),
+                        onPressed: () {
+                          if (app.selected.length == peers.length) {
+                            app.selected.clear();
+                          } else {
+                            app.selected.addAll(peers.map((p) => p.id));
+                          }
+                          setState(() {});
+                        },
+                        child: Text(app.selected.length == peers.length ? 'Select none' : 'Select all'),
+                      )
+                    : null,
+              ),
+              if (peers.isEmpty)
+                AppCard(
+                  child: EmptyState(
+                    icon: Icons.devices_other_outlined,
+                    tone: Tone.accent,
+                    title: 'No paired devices yet',
+                    message: 'Install Ecosystem on your phone and PC, put them on the same Wi-Fi (or connect a USB '
+                        'cable) and pair them once. After that they connect from anywhere.',
+                    action: FilledButton.icon(
+                        onPressed: _pair, icon: const Icon(Icons.add_link, size: 18), label: const Text('Pair a device')),
+                  ),
+                )
+              else
+                LayoutBuilder(builder: (context, c) {
+                  final cols = math.max(1, (c.maxWidth / 340).floor());
+                  final sorted = [...peers]..sort((a, b) {
+                      final ra = app.available(a.id) ? 0 : 1, rb = app.available(b.id) ? 0 : 1;
+                      return ra != rb ? ra - rb : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+                    });
+                  Widget card(PeerView p) => DeviceCard(key: ValueKey(p.id), peer: p);
+                  if (cols == 1) {
+                    return Column(children: [
+                      for (var i = 0; i < sorted.length; i++) ...[
+                        if (i > 0) const SizedBox(height: Space.md),
+                        card(sorted[i]),
+                      ],
                     ]);
-                  }),
-                if (app.ui.mode == 'local' && app.nearby.isNotEmpty) ...[
-                  const SizedBox(height: 22),
-                  Text('Nearby — not paired yet', style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  for (final n in app.nearby) NearbyTile(n: n),
-                ],
-                const SizedBox(height: 18),
-                Center(
-                  child: OutlinedButton.icon(
-                    icon: const Icon(Icons.add_link),
-                    label: const Text('Pair a new device'),
-                    onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AddDeviceScreen())),
+                  }
+                  // rows of cards of one height, so their buttons line up
+                  return Column(children: [
+                    for (var r = 0; r < sorted.length; r += cols) ...[
+                      if (r > 0) const SizedBox(height: Space.md),
+                      IntrinsicHeight(
+                        child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                          for (var i = r; i < r + cols; i++) ...[
+                            if (i > r) const SizedBox(width: Space.md),
+                            Expanded(child: i < sorted.length ? card(sorted[i]) : const SizedBox()),
+                          ],
+                        ]),
+                      ),
+                    ],
+                  ]);
+                }),
+              if (app.ui.mode == 'local' && app.nearby.isNotEmpty) ...[
+                const SizedBox(height: Space.xl),
+                const SectionLabel('Nearby · not paired yet'),
+                SettingsGroup(children: [for (final n in app.nearby) NearbyTile(n: n)]),
+              ],
+            ],
+          ),
+        );
+        return SafeArea(
+          bottom: false,
+          child: Stack(children: [
+            Positioned.fill(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 1240), child: list),
+              ),
+            ),
+            if (sel > 0)
+              Positioned(
+                left: Space.lg,
+                right: Space.lg,
+                bottom: Space.lg,
+                child: Center(
+                  child: _SelectionBar(
+                    count: sel,
+                    onSend: _pick,
+                    onScreens: Plat.windows ? _openScreens : null,
+                    onClear: () {
+                      app.selected.clear();
+                      setState(() {});
+                    },
                   ),
                 ),
-                const SizedBox(height: 40),
-              ],
-            ),
-          ),
+              ),
+          ]),
         );
       },
     );
   }
 }
 
-/// Drag files here (desktop) or tap to pick (anywhere): sends to the ticked devices.
-class _DropBox extends StatefulWidget {
-  const _DropBox({required this.targets, required this.selected, required this.onFiles, required this.onPick});
+/// How to reach the devices: Local (Wi-Fi or hotspot), Wired (USB) or Remote (internet), each on its own.
+class _RoutePicker extends StatelessWidget {
+  const _RoutePicker();
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AppState.instance;
+    return ListenableBuilder(
+      listenable: app,
+      builder: (context, _) {
+        final phone = MediaQuery.sizeOf(context).width < 600;
+        String? reachable(NetRoute r) {
+          final n = app.peers.where((p) => app.available(p.id, r)).length;
+          return n > 0 ? '$n' : null;
+        }
+
+        SlideItem<NetRoute> item(NetRoute r, IconData icon) => SlideItem(
+              r,
+              label: r.title,
+              icon: icon,
+              caption: phone ? null : r.means,
+              badge: phone ? null : reachable(r),
+            );
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SlidingSwitch<NetRoute>(
+            itemWidth: phone ? null : 200,
+            value: app.selectedRoute,
+            items: [
+              item(NetRoute.wireless, Icons.wifi_rounded),
+              item(NetRoute.wired, Icons.usb_rounded),
+              item(NetRoute.remote, Icons.public_rounded),
+            ],
+            onChanged: (r) {
+              switch (r) {
+                case NetRoute.wireless:
+                  app.chooseMode('local', localKind: 'wireless');
+                case NetRoute.wired:
+                  app.chooseMode('local', localKind: 'wired');
+                case NetRoute.remote:
+                  app.chooseMode('remote');
+              }
+            },
+          ),
+          const SizedBox(height: Space.md),
+          const _RouteHint(),
+        ]);
+      },
+    );
+  }
+}
+
+/// What the chosen connection needs, and how it's doing.
+class _RouteHint extends StatelessWidget {
+  const _RouteHint();
+
+  @override
+  Widget build(BuildContext context) =>
+      ListenableBuilder(listenable: AppState.instance, builder: (context, _) => _hint(context));
+
+  Widget _hint(BuildContext context) {
+    final app = AppState.instance;
+    var tone = Tone.neutral;
+    IconData icon = Icons.info_outline;
+    Widget? action;
+    final String text;
+    switch (app.selectedRoute) {
+      case NetRoute.remote:
+        final r = app.remote;
+        if (!app.ui.remote.enabled) {
+          text = 'Remote is turned off on this device.';
+          tone = Tone.warning;
+          icon = Icons.cloud_off_outlined;
+          action = TextButton(onPressed: () => app.setRemoteEnabled(true), child: const Text('Turn on'));
+        } else if (r == null || r.brokersUp == 0) {
+          text = 'Connecting to the relay… both devices need internet.';
+          icon = Icons.cloud_sync_outlined;
+        } else {
+          text = 'Online. Paired devices with internet show up here, wherever they are.';
+          tone = Tone.success;
+          icon = Icons.cloud_done_outlined;
+        }
+      case NetRoute.wired:
+        icon = Icons.usb;
+        if (Plat.windows) {
+          if (app.state['adb'] == true) {
+            text = 'Plug in a phone with USB debugging on. Paired phones get direct access: no prompts, even with the screen off.';
+          } else {
+            text = 'Wired needs Android platform-tools (adb) on this PC. Install it, or use Local.';
+            tone = Tone.warning;
+          }
+        } else {
+          text = 'Plug this phone into a PC running Ecosystem (USB debugging on) for the lowest latency.';
+        }
+      case NetRoute.wireless:
+        icon = Icons.wifi;
+        text = 'Devices on the same Wi-Fi or hotspot show up by themselves. 5 GHz Wi-Fi is fastest.';
+    }
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 180),
+      child: Row(key: ValueKey(text), children: [
+        Icon(icon, size: 16, color: tone == Tone.neutral ? AppColors.textFaint : tone.color),
+        const SizedBox(width: Space.sm),
+        Expanded(
+          child: Text(text,
+              style:
+                  Theme.of(context).textTheme.bodySmall?.copyWith(color: tone == Tone.neutral ? AppColors.textMuted : tone.color)),
+        ),
+        ?action,
+      ]),
+    );
+  }
+}
+
+/// Drag files here (or click to choose): they go to the ticked devices, else to every reachable one.
+class _DropZone extends StatefulWidget {
+  const _DropZone({required this.targets, required this.selected, required this.onFiles, required this.onPick});
   final List<String> targets;
   final bool selected;
   final Future<void> Function(List<String>) onFiles;
   final Future<void> Function() onPick;
 
   @override
-  State<_DropBox> createState() => _DropBoxState();
+  State<_DropZone> createState() => _DropZoneState();
 }
 
-class _DropBoxState extends State<_DropBox> {
+class _DropZoneState extends State<_DropZone> {
   bool _over = false;
 
   @override
   Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
     final to = widget.targets.isEmpty
-        ? 'no reachable device'
-        : widget.targets.length <= 3
-            ? widget.targets.join(', ')
-            : '${widget.targets.length} devices';
-    final box = InkWell(
-      borderRadius: BorderRadius.circular(18),
-      onTap: widget.onPick,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 18),
-        decoration: BoxDecoration(
-          color: _over ? const Color(0x334F46E5) : const Color(0xFF15161D),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: _over ? accent : const Color(0xFF34364A), width: 1.6),
-        ),
-        child: Column(children: [
-          Icon(_over ? Icons.file_download_done : Icons.upload_file, size: 30, color: accent),
-          const SizedBox(height: 8),
-          Text(
-            Platform.isAndroid ? 'Tap to choose files to send' : 'Drop files or folders here — or click to choose',
-            style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w500),
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 4),
-          Text(
-            '${widget.selected ? 'To the ticked devices' : 'To every reachable device'}: $to',
-            style: TextStyle(color: widget.targets.isEmpty ? Colors.amber : Colors.white54, fontSize: 12.5),
-            textAlign: TextAlign.center,
-          ),
-        ]),
-      ),
-    );
+        ? 'No device is reachable right now'
+        : '${widget.selected ? 'To the selected devices' : 'To every reachable device'}: '
+            '${widget.targets.length <= 3 ? widget.targets.join(', ') : '${widget.targets.length} devices'}';
     return DropTarget(
       onDragEntered: (_) => setState(() => _over = true),
       onDragExited: (_) => setState(() => _over = false),
@@ -467,7 +610,36 @@ class _DropBoxState extends State<_DropBox> {
         setState(() => _over = false);
         widget.onFiles(d.files.map((f) => f.path).toList());
       },
-      child: box,
+      child: DashedBorder(
+        color: _over ? AppColors.accent : AppColors.borderStrong,
+        child: Material(
+          color: _over ? AppColors.accentSoft : Colors.transparent,
+          borderRadius: BorderRadius.circular(Radii.lg),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(Radii.lg),
+            onTap: widget.onPick,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Space.lg, vertical: 14),
+              child: Row(children: [
+                IconTile(_over ? Icons.file_download_done_outlined : Icons.upload_file_outlined, size: 40),
+                const SizedBox(width: Space.lg),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(_over ? 'Drop to send' : 'Drop files or folders here to send them', style: t.titleSmall),
+                    const SizedBox(height: 2),
+                    Text(to,
+                        style: t.bodySmall?.copyWith(color: widget.targets.isEmpty ? AppColors.warningText : null),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                  ]),
+                ),
+                const SizedBox(width: Space.md),
+                OutlinedButton(onPressed: widget.onPick, child: const Text('Browse…')),
+              ]),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -480,120 +652,55 @@ class _SelectionBar extends StatelessWidget {
   final VoidCallback? onScreens;
 
   @override
-  Widget build(BuildContext context) => SafeArea(
-        child: Container(
-          margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          decoration: BoxDecoration(color: const Color(0xFF23253A), borderRadius: BorderRadius.circular(16)),
-          child: Row(children: [
-            Text('$count selected', style: const TextStyle(fontWeight: FontWeight.w600)),
-            const Spacer(),
-            if (onScreens != null) ...[
-              FilledButton.tonalIcon(onPressed: onScreens, icon: const Icon(Icons.grid_view, size: 18), label: const Text('Open screens')),
-              const SizedBox(width: 8),
-            ],
-            FilledButton.icon(onPressed: onSend, icon: const Icon(Icons.send, size: 18), label: const Text('Send files')),
-            IconButton(tooltip: 'Clear selection', onPressed: onClear, icon: const Icon(Icons.close)),
-          ]),
+  Widget build(BuildContext context) => Container(
+        constraints: const BoxConstraints(maxWidth: 560),
+        padding: const EdgeInsets.fromLTRB(Space.lg, Space.sm, Space.sm, Space.sm),
+        decoration: BoxDecoration(
+          color: AppColors.raised,
+          borderRadius: BorderRadius.circular(Radii.lg),
+          border: Border.all(color: AppColors.borderStrong),
+          boxShadow: const [BoxShadow(color: Color(0x80000000), blurRadius: 24, offset: Offset(0, 8))],
         ),
+        child: Row(children: [
+          Text('$count selected', style: Theme.of(context).textTheme.titleSmall),
+          const Spacer(),
+          if (onScreens != null) ...[
+            OutlinedButton.icon(
+                onPressed: onScreens, icon: const Icon(Icons.grid_view_rounded, size: 18), label: const Text('Open screens')),
+            const SizedBox(width: Space.sm),
+          ],
+          FilledButton.icon(onPressed: onSend, icon: const Icon(Icons.send_rounded, size: 18), label: const Text('Send files')),
+          IconButton(tooltip: 'Clear selection', onPressed: onClear, icon: const Icon(Icons.close)),
+        ]),
       );
-}
-
-class _ThisDevice extends StatelessWidget {
-  const _ThisDevice();
-
-  @override
-  Widget build(BuildContext context) {
-    final app = AppState.instance;
-    final ns = app.nodeSettings;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(color: const Color(0xFF181A21), borderRadius: BorderRadius.circular(14)),
-      child: Row(children: [
-        Icon(platformIcon(app.platform), color: Colors.white54),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('This device: ${app.myName}', style: const TextStyle(fontWeight: FontWeight.w500)),
-            Text(
-              [
-                if (ns['allowControl'] == true) 'Can be controlled' else 'Control off',
-                if (ns['allowBrowse'] == true) 'Files shared' else 'Files private',
-                if (app.ui.remote.enabled) 'Remote ${app.remote?.status ?? 'off'}' else 'Remote off',
-                if (Platform.isAndroid && app.hostStatus['direct'] == true) 'Direct access on',
-              ].join(' · '),
-              style: const TextStyle(color: Colors.white54, fontSize: 12.5),
-            ),
-          ]),
-        ),
-      ]),
-    );
-  }
-}
-
-class _ModeHint extends StatelessWidget {
-  const _ModeHint();
-
-  @override
-  Widget build(BuildContext context) {
-    final app = AppState.instance;
-    final String text;
-    IconData icon = Icons.info_outline;
-    Color color = Colors.white60;
-    if (app.ui.mode == 'remote') {
-      final r = app.remote;
-      if (!app.ui.remote.enabled) {
-        text = 'Remote is off. Turn it on in Settings → Remote.';
-        color = Colors.orangeAccent;
-      } else if (r == null || r.brokersUp == 0) {
-        text = 'Connecting to the internet relay… (needs internet on both devices)';
-      } else {
-        text = 'Online. Paired devices that are on and have internet show up here — anywhere in the world.';
-        icon = Icons.cloud_done_outlined;
-        color = Colors.greenAccent;
-      }
-    } else if (app.ui.localKind == 'wired') {
-      if (app.platform == 'windows') {
-        text = app.state['adb'] == true
-            ? 'Plug in a phone with USB debugging on. A paired phone gets direct access: no prompts, works with its screen off.'
-            : 'USB needs Android platform-tools (adb). Install it or use Wireless.';
-      } else {
-        text = 'Plug this phone into a PC running Ecosystem (USB debugging on). Lowest latency.';
-      }
-    } else {
-      text = 'Devices on the same Wi-Fi or hotspot appear automatically. 5 GHz Wi-Fi is fastest.';
-    }
-    return Row(children: [
-      Icon(icon, size: 18, color: color),
-      const SizedBox(width: 8),
-      Expanded(child: Text(text, style: TextStyle(color: color, fontSize: 13))),
-    ]);
-  }
 }
 
 class _SessionsBanner extends StatelessWidget {
   const _SessionsBanner();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      ListenableBuilder(listenable: AppState.instance, builder: (context, _) => _banner(context));
+
+  Widget _banner(BuildContext context) {
     final app = AppState.instance;
+    if (app.sessions.isEmpty) return const SizedBox.shrink();
     final names = app.sessions.map((s) => s['peerName']).toSet().join(', ');
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(color: const Color(0x334F46E5), borderRadius: BorderRadius.circular(12)),
-      child: Row(children: [
-        const Icon(Icons.screen_share_outlined, color: accent),
-        const SizedBox(width: 10),
-        Expanded(child: Text('$names is viewing / controlling this device')),
-        TextButton(
-          onPressed: () async {
-            await app.updateNodeSettings({'allowControl': false});
-            if (Platform.isAndroid) await AndroidBridge.stopScreenCapture();
-            app.toast('Remote control turned off (turn it back on in Settings)');
-          },
-          child: const Text('Stop'),
-        ),
-      ]),
+    return Padding(
+      padding: const EdgeInsets.only(top: Space.md),
+      child: Callout(
+      icon: Icons.screen_share_outlined,
+      title: '$names is connected to this device',
+      message: 'It can see this screen and control it.',
+      action: TextButton(
+        onPressed: () async {
+          await app.updateNodeSettings({'allowControl': false});
+          if (Platform.isAndroid) await AndroidBridge.stopScreenCapture();
+          app.toast('Remote control turned off (turn it back on in Settings)');
+        },
+        child: const Text('Stop'),
+      ),
+      ),
     );
   }
 }
@@ -602,64 +709,35 @@ class _AndroidSetupCard extends StatelessWidget {
   const _AndroidSetupCard();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      ListenableBuilder(listenable: AppState.instance, builder: (context, _) => _card(context));
+
+  Widget _card(BuildContext context) {
     final app = AppState.instance;
     final hs = app.hostStatus;
     if (hs.isEmpty) return const SizedBox.shrink();
     final direct = hs['direct'] == true;
     final missing = <String>[
-      if (!direct && hs['accessibility'] != true) 'Allow PCs to control it (Accessibility)',
-      if (hs['allFiles'] != true) 'Allow browsing all files',
-      if (hs['battery'] == false) 'Let it run in the background (otherwise it can drop offline while the screen is off)',
+      if (!direct && hs['accessibility'] != true) 'control by PCs (Accessibility)',
+      if (hs['allFiles'] != true) 'browsing all files',
+      if (hs['battery'] == false) 'running in the background',
     ];
     if (missing.isEmpty) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: Card(
-        color: const Color(0xFF1E1B2E),
-        child: ListTile(
-          leading: const Icon(Icons.verified_user_outlined, color: accent),
-          title: const Text('Finish setting up this phone'),
-          subtitle: Text('${missing.join(' · ')}\nEasiest: plug it into your PC once — Ecosystem sets it up.'),
-          isThreeLine: true,
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const SettingsScreen())),
-        ),
+      padding: const EdgeInsets.only(top: Space.md),
+      child: Callout(
+        icon: Icons.verified_user_outlined,
+        tone: Tone.warning,
+        title: 'Finish setting up this phone',
+        message: 'Allow ${missing.join(', ')}. Easiest: plug it into your PC once — Ecosystem sets it up.',
+        onTap: () => HomeScreen.page.value = 2,
       ),
     );
   }
 }
 
-class _EmptyDevices extends StatelessWidget {
-  const _EmptyDevices();
-
-  @override
-  Widget build(BuildContext context) => Card(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(children: [
-            const Icon(Icons.devices_other, size: 44, color: Colors.white38),
-            const SizedBox(height: 10),
-            const Text('No paired devices yet', style: TextStyle(fontSize: 16)),
-            const SizedBox(height: 6),
-            const Text(
-              'Install Ecosystem on your phone and PC, connect them to the same Wi-Fi (or a USB cable) '
-              'and pair once. After that they connect from anywhere.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.white60),
-            ),
-            const SizedBox(height: 14),
-            FilledButton.icon(
-              icon: const Icon(Icons.add_link),
-              label: const Text('Pair a device'),
-              onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AddDeviceScreen())),
-            ),
-          ]),
-        ),
-      );
-}
-
-/// A paired device: status on the chosen route, tick box, screen / files / send.
+/// A paired device: how it's reachable on the chosen connection, and what to do with it.
+/// Clicking it connects and shows its screen.
 class DeviceCard extends StatefulWidget {
   const DeviceCard({super.key, required this.peer});
   final PeerView peer;
@@ -669,59 +747,90 @@ class DeviceCard extends StatefulWidget {
 }
 
 class _DeviceCardState extends State<DeviceCard> {
-  bool _busy = false;
+  String? _busy; // the action under way: screen, files, send, ring or clip
   bool _drag = false;
 
   AppState get app => AppState.instance;
   PeerView get p => widget.peer;
 
-  (String, Color) _status() {
+  /// Short status, its tone and the longer explanation.
+  (String, Tone, String) _status() {
     final ok = app.available(p.id);
     final checking = app.refreshing;
-    final direct = app.isDirect(p.id) ? ' · direct access' : '';
     return switch (app.selectedRoute) {
-      NetRoute.wired => ok ? ('Connected by USB$direct', Colors.greenAccent) : ('Not connected by USB', Colors.white38),
+      NetRoute.wired => ok
+          ? ('Connected by USB', Tone.success, 'On this PC’s USB cable')
+          : ('Not plugged in', Tone.neutral, 'Not connected to this device by USB'),
       NetRoute.wireless => ok
-          ? ('On this network$direct', Colors.greenAccent)
-          : (checking ? 'Checking…' : 'Not on this network', Colors.white38),
+          ? ('On this network', Tone.success, 'Reachable on this Wi-Fi / hotspot')
+          : checking
+              ? ('Checking…', Tone.neutral, 'Looking for it on this network')
+              : ('Not on this network', Tone.neutral, 'Not found on this Wi-Fi / hotspot'),
       NetRoute.remote => app.hasTunnel(p.id)
-          ? ('Connected over the internet$direct', Colors.greenAccent)
+          ? ('Connected', Tone.success, 'Linked over the internet')
           : ok
-              ? ('Online$direct', Colors.greenAccent)
-              : (checking ? 'Checking…' : 'Offline (no internet or app closed)', Colors.white38),
+              ? ('Online', Tone.success, 'Online: reachable over the internet')
+              : checking
+                  ? ('Checking…', Tone.neutral, 'Asking whether it is online')
+                  : ('Offline', Tone.neutral, 'Offline: no internet, or Ecosystem is closed there'),
     };
   }
 
-  Future<void> _run(Future<void> Function() f) async {
-    if (_busy) return;
-    setState(() => _busy = true);
+  /// What it is, and where it is ("Android phone · 192.168.1.20"), or when it was last around.
+  String _detail(bool reachable) {
+    final kind = switch (p.platform) {
+      'android' => 'Android phone',
+      'ios' => 'iPhone',
+      'windows' => 'Windows PC',
+      'macos' => 'Mac',
+      'linux' => 'Linux PC',
+      _ => 'Device',
+    };
+    if (reachable) {
+      final where = switch (app.selectedRoute) {
+        NetRoute.wireless => app.lanAddress(p.id),
+        NetRoute.wired => 'USB',
+        NetRoute.remote => null,
+      };
+      return where == null ? kind : '$kind · $where';
+    }
+    final seen = p.lastSeen;
+    return seen == null ? kind : '$kind · seen ${timeAgo(seen)}';
+  }
+
+  Future<void> _run(String what, Future<void> Function() f) async {
+    if (_busy != null) return;
+    setState(() => _busy = what);
     try {
       await f();
+    } on TimeoutException {
+      if (mounted) showToast(context, '${p.name} didn’t answer. Is Ecosystem running there?');
     } catch (e) {
       if (mounted) showToast(context, e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _busy = null);
     }
   }
 
-  Future<void> _screen() => _run(() async {
+  /// Connect, and show its screen.
+  void _screen() => _run('screen', () async {
+        final nav = Navigator.of(context);
         if (Platform.isAndroid) {
           await app.prepare(p.id);
           if (!mounted) return;
-          await Navigator.push(context, MaterialPageRoute(builder: (_) => RemoteScreen(peer: p)));
+          await nav.push(MaterialPageRoute(builder: (_) => RemoteScreen(peer: p)));
         } else {
-          if (!mounted) return;
-          await Navigator.push(context, MaterialPageRoute(builder: (_) => DesktopViewerScreen(peers: [p])));
+          DesktopViewerScreen.show(nav, p);
         }
       });
 
-  Future<void> _files() => _run(() async {
+  void _files() => _run('files', () async {
         await app.prepare(p.id);
         if (!mounted) return;
         await Navigator.push(context, MaterialPageRoute(builder: (_) => FilesScreen(peer: p)));
       });
 
-  Future<void> _send([List<String>? paths]) => _run(() async {
+  void _send([List<String>? paths]) => _run('send', () async {
         var files = paths;
         if (files == null) {
           final res = await FilePicker.pickFiles();
@@ -735,10 +844,26 @@ class _DeviceCardState extends State<DeviceCard> {
   Future<void> _menu(String v) async {
     switch (v) {
       case 'rename':
-        final name = await promptText(context, 'Rename', 'Name', initial: p.name);
+        final name = await promptText(context, 'Rename device', 'Name', initial: p.name);
         if (name != null && name.trim().isNotEmpty) await app.renamePeer(p.id, name.trim());
+      case 'ring':
+        await _run('ring', () async {
+          await ringDevice(p);
+          if (!mounted) return;
+          showToast(
+            context,
+            'Ringing ${p.name} for 20 seconds, even on silent. Its power button stops it.',
+            action: SnackBarAction(label: 'Stop', onPressed: () => ringDevice(p, on: false).ignore()),
+          );
+        });
+      case 'clip':
+        await _run('clip', () async {
+          final sent = await sendClipboard(p);
+          if (mounted) showToast(context, sent ? 'Clipboard sent to ${p.name}' : 'The clipboard has no text to send');
+        });
       case 'unpair':
-        if (await confirm(context, 'Unpair ${p.name}?', 'You will need to pair again to connect.', 'Unpair')) {
+        if (!mounted) return;
+        if (await confirm(context, 'Unpair ${p.name}?', 'You will need to pair them again to connect.', 'Unpair')) {
           await app.unpair(p.id);
         }
       case 'disconnect':
@@ -748,108 +873,135 @@ class _DeviceCardState extends State<DeviceCard> {
 
   @override
   Widget build(BuildContext context) {
-    final (status, color) = _status();
+    final t = Theme.of(context).textTheme;
+    final (status, tone, explain) = _status();
     final selected = app.selected.contains(p.id);
     final reachable = app.available(p.id);
-    final card = Card(
-      color: _drag
-          ? const Color(0xFF26244A)
-          : selected
-              ? const Color(0xFF22243A)
-              : reachable
-                  ? null
-                  : const Color(0xFF17181E),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: selected ? accent : Colors.transparent),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () => app.toggleSelected(p.id),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(6, 10, 6, 12),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Checkbox(value: selected, onChanged: (_) => app.toggleSelected(p.id)),
-              Stack(children: [
-                CircleAvatar(
-                  radius: 21,
-                  backgroundColor: const Color(0xFF262833),
-                  child: Icon(platformIcon(p.platform), color: Colors.white70),
-                ),
-                Positioned(
-                  right: 0,
-                  bottom: 0,
-                  child: Container(
-                    width: 12,
-                    height: 12,
-                    decoration: BoxDecoration(
-                      color: color == Colors.white38 ? const Color(0xFF555A66) : color,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: const Color(0xFF1C1D24), width: 2),
-                    ),
+    final direct = app.isDirect(p.id);
+    final selecting = app.selected.isNotEmpty;
+    final busy = _busy != null;
+    final connecting = _busy == 'screen';
+    const tight = EdgeInsets.symmetric(horizontal: 12);
+    Widget menuItem(IconData icon, String text, {bool danger = false}) => ListTile(
+          leading: Icon(icon, color: danger ? AppColors.dangerText : null),
+          title: Text(text, style: danger ? const TextStyle(color: AppColors.dangerText) : null),
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+        );
+    final connectIcon = connecting
+        ? SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2, color: reachable ? Colors.white : AppColors.accentBright),
+          )
+        : Icon(p.isPhone ? Icons.smartphone_rounded : Icons.cast_rounded, size: 18);
+    final connectLabel = Text(connecting ? 'Connecting…' : 'Connect', maxLines: 1, overflow: TextOverflow.ellipsis);
+    final card = AppCard(
+      selected: selected,
+      highlight: _drag,
+      onTap: selecting ? () => app.toggleSelected(p.id) : (busy ? null : _screen),
+      onLongPress: () => app.toggleSelected(p.id),
+      padding: const EdgeInsets.fromLTRB(Space.lg, Space.lg, Space.sm, Space.lg),
+      // stretched to the tallest card in its row: the room goes above the buttons
+      child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Tooltip(
+            message: reachable ? 'Click to see and control ${p.name}' : explain,
+            child: DeviceGlyph(phone: p.isPhone, lit: reachable, size: 52),
+          ),
+          const SizedBox(width: Space.md),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const SizedBox(height: 2),
+              Text(p.name, style: t.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+              const SizedBox(height: 2),
+              Text(_detail(reachable),
+                  style: t.bodySmall?.copyWith(color: AppColors.textMuted), maxLines: 1, overflow: TextOverflow.ellipsis),
+              const SizedBox(height: Space.sm),
+              Wrap(spacing: 6, runSpacing: 4, children: [
+                Tooltip(message: explain, child: StatusPill(status, tone: tone)),
+                if (app.battery(p.id) case (final level, final charging) when reachable)
+                  Tooltip(
+                    message: charging ? 'Battery $level%, charging' : 'Battery $level%',
+                    child: StatusPill('$level%',
+                        tone: level <= 15 && !charging ? Tone.warning : Tone.neutral,
+                        icon: _batteryIcon(level, charging)),
                   ),
-                ),
+                if (direct)
+                  const Tooltip(
+                    message: 'Direct access: no prompts, real touch, works with the screen off',
+                    child: StatusPill('Direct access', tone: Tone.accent, icon: Icons.bolt),
+                  ),
               ]),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(p.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
-                  const SizedBox(height: 2),
-                  Text(status, style: TextStyle(color: color, fontSize: 12.5)),
-                ]),
-              ),
-              if (_busy)
-                const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
-                ),
-              PopupMenuButton<String>(
-                onSelected: _menu,
-                itemBuilder: (_) => [
-                  const PopupMenuItem(value: 'rename', child: Text('Rename')),
-                  if (app.hasTunnel(p.id)) const PopupMenuItem(value: 'disconnect', child: Text('Close remote connection')),
-                  const PopupMenuItem(value: 'unpair', child: Text('Unpair')),
-                ],
-              ),
             ]),
-            const SizedBox(height: 8),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Row(children: [
-                Expanded(
-                  child: reachable
-                      ? FilledButton.icon(
-                          onPressed: _busy ? null : _screen,
-                          icon: Icon(p.isPhone ? Icons.phone_android : Icons.cast, size: 18),
-                          label: Text(p.isPhone ? 'Screen' : 'Control'),
-                        )
-                      : OutlinedButton.icon(
-                          onPressed: _busy ? null : _screen,
-                          icon: Icon(p.isPhone ? Icons.phone_android : Icons.cast, size: 18),
-                          label: Text(p.isPhone ? 'Screen' : 'Control'),
-                        ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: FilledButton.tonalIcon(
-                    onPressed: _busy ? null : _files,
-                    icon: const Icon(Icons.folder_open, size: 18),
-                    label: const Text('Files'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                IconButton.filledTonal(
-                  tooltip: 'Send files',
-                  onPressed: _busy ? null : _send,
-                  icon: const Icon(Icons.upload_file, size: 20),
-                ),
-              ]),
+          ),
+          if (busy && !connecting)
+            const Padding(
+              padding: EdgeInsets.all(10),
+              child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else
+            _SelectToggle(selected: selected, onTap: () => app.toggleSelected(p.id)),
+          PopupMenuButton<String>(
+            tooltip: 'More',
+            icon: const Icon(Icons.more_vert, size: 20, color: AppColors.textMuted),
+            onSelected: _menu,
+            itemBuilder: (_) => [
+              PopupMenuItem(value: 'rename', child: menuItem(Icons.edit_outlined, 'Rename')),
+              if (p.isPhone)
+                PopupMenuItem(value: 'ring', child: menuItem(Icons.notifications_active_outlined, 'Ring phone')),
+              PopupMenuItem(value: 'clip', child: menuItem(Icons.content_paste_go, 'Send clipboard')),
+              if (app.hasTunnel(p.id))
+                PopupMenuItem(value: 'disconnect', child: menuItem(Icons.link_off, 'Close remote link')),
+              const PopupMenuDivider(),
+              PopupMenuItem(value: 'unpair', child: menuItem(Icons.delete_outline, 'Unpair', danger: true)),
+            ],
+          ),
+        ]),
+        Padding(
+          padding: const EdgeInsets.only(top: Space.lg, right: Space.sm),
+          child: Row(children: [
+            Expanded(
+              flex: 5,
+              child: reachable
+                  ? FilledButton.icon(
+                      style: FilledButton.styleFrom(padding: tight),
+                      onPressed: busy ? null : _screen,
+                      icon: connectIcon,
+                      label: connectLabel)
+                  : OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(padding: tight),
+                      onPressed: busy ? null : _screen,
+                      icon: connectIcon,
+                      label: connectLabel),
+            ),
+            const SizedBox(width: Space.sm),
+            Expanded(
+              flex: 4,
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(padding: tight),
+                onPressed: busy ? null : _files,
+                icon: const Icon(Icons.folder_open_outlined, size: 18),
+                label: const Text('Files', maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+            ),
+            const SizedBox(width: Space.sm),
+            IconButton.outlined(
+              tooltip: 'Send files to ${p.name}',
+              style: IconButton.styleFrom(
+                side: const BorderSide(color: AppColors.borderStrong),
+                minimumSize: const Size(40, 40),
+                foregroundColor: AppColors.text,
+              ),
+              onPressed: busy ? null : _send,
+              icon: const Icon(Icons.upload_file_outlined, size: 20),
             ),
           ]),
         ),
-      ),
+      ]),
     );
+    if (!Plat.windows) return card;
     return DropTarget(
       onDragEntered: (_) => setState(() => _drag = true),
       onDragExited: (_) => setState(() => _drag = false),
@@ -862,6 +1014,46 @@ class _DeviceCardState extends State<DeviceCard> {
   }
 }
 
+IconData _batteryIcon(int level, bool charging) {
+  if (charging) return Icons.battery_charging_full;
+  if (level >= 95) return Icons.battery_full;
+  const bars = [
+    Icons.battery_0_bar,
+    Icons.battery_1_bar,
+    Icons.battery_2_bar,
+    Icons.battery_3_bar,
+    Icons.battery_4_bar,
+    Icons.battery_5_bar,
+    Icons.battery_6_bar,
+  ];
+  return bars[(level * 7 ~/ 100).clamp(0, 6)];
+}
+
+/// A round tick: picks the device for "send to several" / "open several screens".
+class _SelectToggle extends StatelessWidget {
+  const _SelectToggle({required this.selected, required this.onTap});
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: selected ? 'Deselect' : 'Select',
+        onPressed: onTap,
+        icon: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          width: 20,
+          height: 20,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: selected ? AppColors.accent : Colors.transparent,
+            border: Border.all(color: selected ? AppColors.accent : AppColors.borderStrong, width: 1.6),
+          ),
+          child: selected ? const Icon(Icons.check, size: 14, color: Colors.white) : null,
+        ),
+      );
+}
+
+/// An unpaired device found on this network or cable.
 class NearbyTile extends StatelessWidget {
   const NearbyTile({super.key, required this.n});
   final Map<String, dynamic> n;
@@ -869,15 +1061,15 @@ class NearbyTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final usb = n['usb'] == true;
-    return Card(
-      child: ListTile(
-        leading: Icon(platformIcon(n['platform'] as String? ?? ''), color: Colors.white60),
-        title: Text(n['name'] as String? ?? 'Device'),
-        subtitle: Text(usb ? 'USB cable' : '${n['address']}'),
-        trailing: FilledButton.tonal(
-          onPressed: () => startPairing(context, n['address'] as String, (n['port'] as num).toInt(), n['name'] as String? ?? 'Device'),
-          child: const Text('Pair'),
-        ),
+    final name = n['name'] as String? ?? 'Device';
+    return SettingsTile(
+      title: name,
+      subtitle: usb ? 'USB cable' : '${n['address']}',
+      icon: platformIcon(n['platform'] as String? ?? ''),
+      iconTone: Tone.neutral,
+      trailing: FilledButton.tonal(
+        onPressed: () => startPairing(context, n['address'] as String, (n['port'] as num).toInt(), name),
+        child: const Text('Pair'),
       ),
     );
   }
