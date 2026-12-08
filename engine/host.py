@@ -498,9 +498,24 @@ class VideoSession:
 
     The base round trip must be the link's, not one inflated by our own
     backlog: a backlog would otherwise "become" the base and be kept for good
-    (a stream stuck many seconds behind). So every few seconds the stream
-    drains - waits until everything sent is acknowledged - and the next frame
-    measures the real round trip.
+    (a stream stuck many seconds behind). A frame sent while nothing else is in
+    flight measures it as it is; when none has been for PROBE_EVERY (steady
+    motion), the stream drains - waits until everything sent is acknowledged -
+    and the next frame measures it.
+
+    H.264 bitrate: every change costs NVENC a keyframe (a moment of blur), so
+    it changes rarely and only on evidence. What the link carries comes from
+    delivery rates and from how long lone big frames take to cross it. Mobile
+    links stall for a moment every few seconds whatever the bitrate and then
+    catch up in a burst, so waiting for the link alone isn't a reason to step
+    down: the bitrate drops when the link held frames back for a couple of
+    seconds without ever delivering faster than the encoder. Remote streams run
+    at most REMOTE_FPS, NVENC's slower preset with a second pass, and no
+    periodic keyframes (viewers ask for one when they need it).
+
+    When the screen stops changing, the last picture is offered to the encoder
+    again for a moment (REFINE_*): each pass sharpens it, so text settles crisp
+    within a second instead of staying as blurred as it was while moving.
 
     JPEG viewers acknowledge frames too when they say so (`ack_jpeg`; older
     ones don't, and would otherwise stall the stream). A JPEG frame is a whole
@@ -508,13 +523,21 @@ class VideoSession:
     """
 
     MAX_FPS = 240
+    REMOTE_FPS = 30        # over the internet, a sharper picture beats more frames of a blurred one
     MIN_BITRATE = 0.3e6
     MAX_DELAY = 1.0        # s a frame may be in flight, whatever the link
-    PROBE_EVERY = 4.0      # s between drains
+    PROBE_EVERY = 8.0      # s without a frame sent into an empty pipe before a drain
     PROBE_MAX_WAIT = 20.0  # s a drain may take: it runs until a backlog is really gone
     STALL_RESET = 12.0     # s without any acknowledgement before giving up on what's in flight
+    REFINE_AFTER = 0.08    # s after the screen stops changing: offer it again at the frame rate...
+    REFINE_FOR = 1.5       # ...until this long after the change,
+    REFINE_INFLIGHT = 1    # ...with at most this many other frames on their way
+    RATE_HOLD = 6.0        # s between H.264 bitrate changes up (each costs a keyframe)
+    PROBE_HOLD = 12.0      # s before trying a higher bitrate than the link has shown
     RTT_BUCKET = 10.0      # base round trip = minimum over the last 3 such buckets
     BW_BUCKET = 2.0        # link rate = maximum delivery rate over the last 5 such buckets
+    DISPERSION_MIN = 16_000  # bytes: a lone frame at least this big shows the link's rate
+    SMALL_FRAME = 3_000      # bytes: a frame this small takes the link no noticeable time
 
     def __init__(self, sock: socket.socket, req: dict):
         self.sock = sock
@@ -528,12 +551,14 @@ class VideoSession:
         if codec == "h264" and pick_h264_encoder() is None:
             codec = "jpeg"
         self.codec = codec
+        # over the internet (viewers that ask to start low are remote ones as well)
+        self.remote = bool(req.get("remote")) or float(req.get("start_mbps", 0) or 0) > 0
         self._apply(req)
         self.enc_fps = self.fps
         self.acks = bool(req.get("ack")) and (codec == "h264" or bool(req.get("ack_jpeg")))
         self.name = "video[%s]" % req.get("peer", "local")
         self.req = {k: req.get(k) for k in ("codec", "fps", "bitrate_mbps", "start_mbps", "max_height", "ack",
-                                            "ack_jpeg")}
+                                            "ack_jpeg", "remote")}
         # flow control state
         self.fc = threading.Condition()
         self.sent = 0
@@ -541,9 +566,12 @@ class VideoSession:
         self.send_times: dict[int, float] = {}
         self.send_sizes: dict[int, int] = {}
         self.send_full: dict[int, bool] = {}  # sent the moment the link had room (it was the limit)
+        self.send_clean: set[int] = set()  # sent with (next to) nothing in flight (see _sample_frame)
         self.link_limited = False  # the frame being prepared waited for the link
         now = time.perf_counter()
         self.rtt_min = [float("inf")] * 3  # current + two previous RTT_BUCKETs
+        self.rtt_small = [float("inf")] * 3  # the same, of frames up to SMALL_FRAME only
+        self.small_samples = 0
         self.rtt_bucket = now
         self.last_rtt = 0.0
         self.inflight_bytes = 0
@@ -554,7 +582,7 @@ class VideoSession:
         self.link_measured = False  # link_now holds a sample taken while the link set the pace
         self.link_now = 0.0  # recent delivery rate, bytes/s: follows a slower link within a second
         self.stall_resets = 0
-        self.probe_at = time.perf_counter() + 1.0  # first drain soon: the start-up burst skews samples
+        self.clean_at = time.perf_counter()  # last frame sent with nothing else in flight
         self.probing_since = 0.0
         self.last_ack_at = time.perf_counter()
         # bitrate in use (<= self.bitrate, the target); remote viewers ask to start low and climb
@@ -564,7 +592,12 @@ class VideoSession:
         self.win_bytes = 0
         self.win_frames = 0
         self.win_skipped = 0.0
-        self.calm = 0
+        self.rate_at = now          # last bitrate change (see _h264_rate)
+        self.blurred_at = 0.0       # last keyframe: a still screen is sharpened again after one
+        self.rate_changes = 0
+        self.tight = 0              # seconds in a row the link held frames back
+        self.demand: collections.deque = collections.deque(maxlen=4)  # recent seconds that used the bitrate
+        self.held: collections.deque = collections.deque(maxlen=4)  # share of recent seconds spent waiting
         # JPEG frame sizing (see JPEG_LEVELS)
         self.jpeg_level: int | None = None  # level for changing pictures
         self.jpeg_k = 0.0                   # level-0 frame size of the current content, bytes
@@ -574,6 +607,8 @@ class VideoSession:
 
     def _apply(self, opts: dict):
         self.fps = int(min(self.MAX_FPS, max(5, int(opts.get("fps", getattr(self, "fps", 60))))))
+        if self.remote:
+            self.fps = min(self.fps, self.REMOTE_FPS)
         self.max_h = int(opts.get("max_height", getattr(self, "max_h", 1080)))
         self.bitrate = float(opts.get("bitrate_mbps", getattr(self, "bitrate", 12e6) / 1e6)) * 1e6
         self.quality = int(opts.get("jpeg_quality", getattr(self, "quality", 80)))
@@ -636,16 +671,25 @@ class VideoSession:
             got = 0
             full = False
             for k in range(self.acked + 1, n + 1):
-                got += self.send_sizes.pop(k, 0)
+                size = self.send_sizes.pop(k, 0)
+                got += size
                 t = self.send_times.pop(k, None)
                 full = self.send_full.pop(k, False)
+                clean = k in self.send_clean
+                self.send_clean.discard(k)
                 if k == n and t is not None:
                     rtt = now - t
                     self.last_rtt = rtt
                     if now - self.rtt_bucket > self.RTT_BUCKET:
                         self.rtt_min = [float("inf")] + self.rtt_min[:-1]
+                        self.rtt_small = [float("inf")] + self.rtt_small[:-1]
                         self.rtt_bucket = now
                     self.rtt_min[0] = min(self.rtt_min[0], rtt)
+                    if size <= self.SMALL_FRAME:
+                        self.rtt_small[0] = min(self.rtt_small[0], rtt)
+                        self.small_samples += 1
+                    elif clean:
+                        self._sample_frame(now, size, rtt)
             self.acked = n
             self.win_bytes += got
             self.inflight_bytes = max(0, self.inflight_bytes - got)
@@ -679,6 +723,23 @@ class VideoSession:
             else:
                 self.link_now = max(self.link_now, rate)
 
+    def _sample_frame(self, now: float, size: int, rtt: float):
+        """A frame sent into an empty pipe crossed the link on its own: whatever its round
+        trip took beyond the base is the time the link needed to carry it. The delivery rate
+        can't show this for a lone frame (it gets one acknowledgement), so without it the
+        link would look only as fast as the encoder - big frames (a keyframe, a still picture
+        being sharpened) show what it really carries. Jitter can only make it look slower."""
+        # The round trip of frames too small to take the link any time (typing, the pointer):
+        # the base of every frame's round trip includes some of its own carrying time.
+        # A few of them may all have met some jitter, which would make the link look faster.
+        spent = rtt - min(self.rtt_small)
+        if size < self.DISPERSION_MIN or spent < 0.004 or self.small_samples < 8:
+            return
+        if now - self.bw_bucket > self.BW_BUCKET:
+            self.bw_max = [0.0] + self.bw_max[:-1]
+            self.bw_bucket = now
+        self.bw_max[0] = max(self.bw_max[0], size / spent)
+
     def _base_rtt(self) -> float:
         m = min(self.rtt_min)
         return 0.04 if m == float("inf") else m
@@ -700,13 +761,13 @@ class VideoSession:
             if inflight > 0 and now - self.probing_since < self.PROBE_MAX_WAIT:
                 return True
             self.probing_since = 0.0
-            self.probe_at = now + self.PROBE_EVERY
         if inflight <= 0:
-            if now >= self.probe_at:
-                self.probe_at = now + self.PROBE_EVERY  # already drained: this frame measures the link
-            self.link_limited = False  # into an empty pipe: its delivery says nothing about the link
+            # Into an empty pipe: its round trip has no backlog of ours in it (the base
+            # stays honest without a drain), and its delivery says nothing about the link.
+            self.clean_at = now
+            self.link_limited = False
             return False
-        if sampled and now >= self.probe_at:
+        if sampled and now - self.clean_at >= self.PROBE_EVERY:
             self.probing_since = now
             return True
         if not sampled:
@@ -739,6 +800,7 @@ class VideoSession:
                     self.send_times.clear()
                     self.send_sizes.clear()
                     self.send_full.clear()
+                    self.send_clean.clear()
                     self.inflight_bytes = 0
                     self.probing_since = 0.0
                     self.last_ack_at = now
@@ -752,6 +814,10 @@ class VideoSession:
             self.win_frames += 1
             if not self.acks:
                 return  # nothing will be acknowledged: keep no books
+            # Into an (all but) empty pipe: a little ahead of it - a keystroke, the pointer -
+            # barely delays it, so its round trip still shows how fast the link carries it.
+            if self.inflight_bytes <= size // 8:
+                self.send_clean.add(self.sent + 1)
             self.sent += 1
             self.send_times[self.sent] = time.perf_counter()
             self.send_sizes[self.sent] = size
@@ -775,15 +841,12 @@ class VideoSession:
             new = self.bitrate
         elif jpeg:
             pass  # no bitrate to set: JPEG frames are sized to the link instead (_jpeg_level)
-        elif frac > 0.04:
-            self.calm = 0
-            new = max(self.MIN_BITRATE, max(self.rate / 2, min(self.rate * 0.8, goodput * 0.9)))
         else:
-            self.calm += 1
-            if self.calm >= 2 and self.rate < self.bitrate:
-                new = min(self.bitrate, self.rate * 1.15 + 3e5)
+            new = self._h264_rate(now, frac, goodput)
         if abs(new - self.rate) > self.rate / 25:
             self.rate = new
+            self.rate_at = now
+            self.rate_changes += 1
             if isinstance(enc, H264Encoder):
                 enc.set_bitrate(new)
         rate = self._link_rate() * 8 if jpeg and self.acks else self.rate
@@ -800,6 +863,36 @@ class VideoSession:
                              self.inflight_bytes // 1024, round(max(self.bw_max) * 8 / 1000),
                              stats["bitrate_kbps"], frames, stats["skipped"], self.stall_resets,
                              " jpeg=" + stats["picture"] if jpeg else "")
+
+    def _h264_rate(self, now: float, frac: float, goodput: float) -> float:
+        """The encoder's bitrate. Every change starts over with a keyframe (a blurred
+        picture for a moment), so it changes seldom: down once the link has held frames
+        back for a couple of seconds without ever delivering faster than the encoder;
+        up to most of what the link has shown it delivers (frames cross it in bursts);
+        and now and then a step up, to find out whether it carries more.
+
+        Waiting for the link alone says little on a mobile link: it stalls for a moment
+        every few seconds whatever the bitrate, and catches up in a burst afterwards."""
+        peak = max(self.bw_max[0], self.bw_max[1]) * 8  # fastest delivery in the last 2-4 s, bits/s
+        cap = max(self.bw_max) * 8                      # ... in the last 10 s
+        rate = self.rate
+        self.demand.append(goodput >= 0.6 * rate)
+        self.held.append(frac)
+        self.tight = self.tight + 1 if frac > 0.25 and peak < 1.15 * rate else 0
+        since = now - self.rate_at
+        if self.tight >= 2 and since >= 2.0:
+            return max(self.MIN_BITRATE, 0.5 * rate, min(0.85 * rate, 0.85 * peak))
+        if rate >= self.bitrate or self.tight:
+            return min(rate, self.bitrate)
+        if since >= (2.0 if not self.rate_changes else self.RATE_HOLD) and cap >= 1.4 * rate:
+            # headroom: after a stall the link has to catch up with what piled up meanwhile
+            return min(self.bitrate, 0.7 * cap, 2 * rate)
+        if (since >= (self.PROBE_HOLD if self.rate_changes >= 3 else 4.0) and self.demand[-1]
+                and sum(self.demand) >= 2 and sum(self.held) / len(self.held) < 0.1):
+            # The encoder uses its bitrate (right now, so the step is put to the test at
+            # once) and the link never held it back: try more.
+            return min(self.bitrate, 1.3 * rate)
+        return rate
 
     # ---------------------------------------------------------------- JPEG --
 
@@ -860,30 +953,34 @@ class VideoSession:
                      self.enc_fps, hz)
             try:
                 if cap.push:
-                    # Frames arrive via the sink as Windows composes them. On a static screen
-                    # the last one is re-offered shortly after a change (so every decoder
-                    # shows the final picture at once), then every 0.5 s.
+                    # Frames arrive via the sink as Windows composes them. Once the screen
+                    # stops changing, the last one is offered again (see _still_offer).
                     offered = 0.0
+                    step = 0.05
                     while self.running.is_set() and not self.restart_capture.is_set():
-                        time.sleep(0.05)
+                        time.sleep(step)
                         cap = SHARED_CAPTURE.check()
                         if cap is None:
                             break
                         now = time.perf_counter()
-                        idle = now - max(cap.last_push, offered)
-                        since_change = now - cap.last_push
-                        if cap.last_frame is not None and (
-                                (0.1 < since_change < 0.16 and offered < cap.last_push) or idle > 0.5):
+                        changed_at = max(cap.last_push, self.blurred_at)
+                        if cap.last_frame is not None and self._still_offer(now, changed_at, offered):
                             offered = now
                             self.mailbox.put(cap.last_frame)
+                        # finer steps while the picture is being sharpened at the frame rate
+                        step = 0.05 if now - changed_at > self.REFINE_FOR else \
+                            min(0.05, max(0.004, 0.5 / max(1, self.enc_fps)))
                     continue
                 interval = 1.0 / fps
                 next_t = time.perf_counter()
-                idle_resend = 0.0
+                idle_resend = changed_at = 0.0
                 while self.running.is_set() and not self.restart_capture.is_set():
                     frame, changed = SHARED_CAPTURE.grab()
                     now = time.perf_counter()
-                    if frame is not None and (changed or now - idle_resend > 0.5):
+                    if changed:
+                        changed_at = now
+                    if frame is not None and (changed or self._still_offer(now, max(changed_at, self.blurred_at),
+                                                                          idle_resend)):
                         idle_resend = now
                         self.mailbox.put(frame)
                     next_t += interval
@@ -895,10 +992,20 @@ class VideoSession:
             finally:
                 SHARED_CAPTURE.release(self.mailbox.put)
 
+    def _still_offer(self, now: float, changed_at: float, offered: float) -> bool:
+        """Offer the unchanged screen again? For a moment after it stops changing, at the
+        frame rate: each H.264 frame sharpens the picture further (frames made during motion
+        are blurred to fit the link), and JPEG sends it once more, sharper, when the link
+        allows. After that every 0.5 s, so a viewer that joins or lost a frame catches up."""
+        since_change = now - changed_at
+        if self.REFINE_AFTER < since_change < self.REFINE_FOR:
+            return now - max(offered, changed_at) >= 0.9 / max(1, self.enc_fps)
+        return now - max(changed_at, offered) > 0.5
+
     def _make_encoder(self, src_w, src_h):
         w, h = scaled_size(src_w, src_h, self.max_h)
         if self.codec == "h264":
-            return H264Encoder(src_w, src_h, w, h, self.enc_fps, self.rate)
+            return H264Encoder(src_w, src_h, w, h, self.enc_fps, self.rate, remote=self.remote)
         return JpegEncoder(src_w, src_h, w, h, self.quality)
 
     def _jpeg_pick(self, frame, now: float) -> int | None:
@@ -915,6 +1022,8 @@ class VideoSession:
     def _encode_loop(self):
         enc = None
         enc_key = None
+        last = None  # the picture encoded last
+        again = False  # ...and it was a repeat, to sharpen it
         seq = 0
         next_ok = 0.0
         try:
@@ -936,8 +1045,9 @@ class VideoSession:
                         self.win_skipped += waited
                     frame, new_seq = self.mailbox.peek()  # the newest picture, not a stale one
                 wait = next_ok - time.perf_counter()
-                if wait > 0:
-                    # Guard against a source running far above the target rate.
+                if wait > 0 and (frame is last or not again):
+                    # Guard against a source running far above the target rate (a new picture
+                    # right after a repeat that sharpened the old one goes out at once).
                     time.sleep(wait)
                     frame, new_seq = self.mailbox.peek()
                 seq = new_seq
@@ -951,6 +1061,7 @@ class VideoSession:
                         enc.close()
                     enc = self._make_encoder(frame.shape[1], frame.shape[0])
                     enc_key = key
+                    last = None
                     cfg = {"codec": enc.codec, "encoder": enc.name, "width": enc.size[0],
                            "height": enc.size[1], "fps": self.enc_fps, "flow": self.acks}
                     send_packet(self.sock, PacketType.CONFIG, json.dumps(cfg).encode())
@@ -960,12 +1071,21 @@ class VideoSession:
                 elif isinstance(enc, H264Encoder) and not self.acks and enc.bitrate != self.bitrate:
                     enc.set_bitrate(self.bitrate)
                 level = 0
+                again = False
                 if isinstance(enc, JpegEncoder):
                     picked = self._jpeg_pick(frame, time.perf_counter())
                     if picked is None:
                         continue
                     level = picked
                     self._jpeg_set(enc, level)
+                elif frame is last and self.acks and not self.keyframe.is_set():
+                    # The same picture again, to sharpen it: only while the link is nearly idle,
+                    # so a change on screen never has to wait behind more than one of them.
+                    with self.fc:
+                        if self.sent - self.acked > self.REFINE_INFLIGHT:
+                            continue
+                    again = True
+                last = frame
                 next_ok = time.perf_counter() + 0.6 / max(1, self.enc_fps)
                 if self.keyframe.is_set():
                     self.keyframe.clear()
@@ -978,6 +1098,10 @@ class VideoSession:
                         # learn how big this content is at level 0 (frames vary with what's on screen)
                         self.jpeg_k = 0.5 * self.jpeg_k + 0.5 * len(pkt) / JPEG_RATIO[level]
                         self.jpeg_frame, self.jpeg_frame_level = frame, level
+                if getattr(enc, "keyframe_out", False):
+                    # A keyframe (a new viewer, a lost decoder, a bitrate change) blurs the
+                    # picture for a moment: sharpen it again if the screen stays still.
+                    self.blurred_at = time.perf_counter()
         finally:
             if enc is not None:
                 enc.close()

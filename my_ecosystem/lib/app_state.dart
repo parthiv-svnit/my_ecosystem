@@ -59,6 +59,7 @@ class UiSettings {
         'minimizeToTray': minimizeToTray,
         'startWithWindows': startWithWindows,
         'remote': remote.toJson(),
+        'videoV': 2,
       };
 
   void apply(Map<String, dynamic> j) {
@@ -66,6 +67,9 @@ class UiSettings {
     mode = v('mode', mode);
     localKind = v('localKind', localKind);
     codec = v('codec', codec);
+    // Before v2 an H.264 bug (a keyframe every third frame) blurred the picture, which
+    // made compatibility mode look like the better choice: give H.264 another go, once.
+    if (j['videoV'] != 2 && codec == 'jpeg') codec = 'h264';
     fps = (j['fps'] as num?)?.toInt() ?? fps;
     bitrateMbps = (j['bitrateMbps'] as num?)?.toDouble() ?? bitrateMbps;
     maxHeight = (j['maxHeight'] as num?)?.toInt() ?? maxHeight;

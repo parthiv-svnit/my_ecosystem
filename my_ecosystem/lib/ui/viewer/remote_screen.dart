@@ -61,6 +61,7 @@ class _RemoteScreenState extends State<RemoteScreen>
   int _jpegReceived = 0; // acknowledged to the host: it keeps only what the link carries in flight
   Size _videoSize = const Size(1920, 1080);
   bool _gotVideo = false;
+  int _blankSeconds = 0; // H.264 frames arriving without a picture (see _onH264Event)
   String? _videoNote; // e.g. waiting for consent on the phone
   int _screenW = 1920, _screenH = 1080;
 
@@ -199,8 +200,9 @@ class _RemoteScreenState extends State<RemoteScreen>
       ...s.videoOptions(),
       if (!pcHost) 'max_height': s.phoneMaxSide,
       // over the internet, start modestly and let the host climb to what the link carries
-      if (_route == 'remote') 'start_mbps': 3,
+      if (_route == 'remote') ...{'remote': true, 'start_mbps': 3},
     };
+    _blankSeconds = 0;
     if (codec == 'h264' && Platform.isAndroid) {
       final dec = H264Decoder();
       _h264 = dec;
@@ -234,10 +236,16 @@ class _RemoteScreenState extends State<RemoteScreen>
     _jpeg = null;
   }
 
-  Future<void> _fallbackToJpeg(String why) async {
+  /// [phone]: it's this phone's decoder that failed, so it stays in compatibility
+  /// mode from now on (instead of failing the same way at every connection).
+  Future<void> _fallbackToJpeg(String why, {bool phone = false}) async {
     await _stopVideo();
     if (!mounted) return;
-    _snack('$why – using compatibility (JPEG) mode');
+    if (phone && s.codec != 'jpeg') {
+      s.codec = 'jpeg';
+      unawaited(app.saveUi());
+    }
+    _snack(phone ? '$why – switched to compatibility mode (More)' : '$why – using compatibility (JPEG) mode');
     try {
       await _startVideo('jpeg');
     } catch (e) {
@@ -369,6 +377,11 @@ class _RemoteScreenState extends State<RemoteScreen>
       case 'stats':
         _fps = (e['fps'] as num).toDouble();
         _kbps = (e['kbps'] as num).toDouble();
+        // Frames arrive but none is shown: this phone's decoder can't do it.
+        if (!_gotVideo && _fps <= 0 && ((e['rx_fps'] as num?) ?? 0) > 0 && ++_blankSeconds >= 6) {
+          _fallbackToJpeg('This phone couldn’t show the H.264 picture', phone: true);
+          return;
+        }
         final first = !_gotVideo && _fps > 0;
         if (_fps > 0) {
           _gotVideo = true;
@@ -380,7 +393,7 @@ class _RemoteScreenState extends State<RemoteScreen>
         if (msg.startsWith('ERR')) {
           _lost(ChannelError(msg).friendly, retry: !msg.contains('unpaired'));
         } else if (!_gotVideo && msg.startsWith('decoder')) {
-          _fallbackToJpeg('Hardware decoding failed');
+          _fallbackToJpeg('Hardware decoding failed', phone: true);
         } else {
           _lost('Video connection lost');
         }

@@ -336,7 +336,7 @@ class ScreenSession extends ChangeNotifier {
         if (phone) 'max_height': app.ui.phoneMaxSide,
         if (phone) 'screen_off': app.ui.phoneScreenOff,
         // over the internet, start modestly and let the host climb to what the link carries
-        if (route == 'remote') 'start_mbps': 3,
+        if (route == 'remote') ...{'remote': true, 'start_mbps': 3},
       };
       final v = NativeVideo();
       _video = v;

@@ -65,9 +65,16 @@ interface CaptureSource {
  * seconds of queue on a slow mobile upload).
  *
  * The base round trip has to be the link's, not one inflated by our own
- * backlog (a backlog would otherwise "become" the base and be kept for good),
- * so every few seconds the stream drains: it waits until everything sent is
- * acknowledged, and the next frame measures the real round trip.
+ * backlog (a backlog would otherwise "become" the base and be kept for good).
+ * A frame sent with nothing else in flight measures it as it is; when none
+ * has been for a while (steady motion), the stream drains: it waits until
+ * everything sent is acknowledged, and the next frame measures it.
+ *
+ * Waiting for the link alone doesn't mean the bitrate is too high: a mobile
+ * link stalls for a moment every few seconds whatever the bitrate, and
+ * catches up in a burst afterwards. The bitrate only steps down when the link
+ * kept frames waiting for a couple of seconds without ever delivering faster
+ * than the encoder.
  */
 class VideoStream(
     private val sock: Socket,
@@ -83,7 +90,7 @@ class VideoStream(
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val RING = 512
         private const val MIN_BITRATE = 300_000
-        private const val PROBE_EVERY = 4_000_000_000L // ns between drains
+        private const val PROBE_EVERY = 8_000_000_000L // ns without a frame into an empty pipe before a drain
         private const val PROBE_MAX = 20_000_000_000L // ns a drain may take: until a backlog is really gone
         private const val MAX_DELAY = 1_000_000_000L // ns a frame may be in flight, whatever the link
         private const val RTT_BUCKET = 10_000_000_000L // base round trip = minimum over the last 3 of these
@@ -131,7 +138,7 @@ class VideoStream(
     private val bwMax = DoubleArray(5) // bytes/s per BW_BUCKET
     private var bwBucketStart = 0L
     private var lastRtt = 0L
-    private var probeAt = System.nanoTime() + 1_000_000_000L // first drain soon: start-up skews samples
+    private var cleanAt = System.nanoTime() // last frame sent with nothing else in flight
     private var probingSince = 0L
     @Volatile private var suspended = false
     private var suspendStart = 0L
@@ -140,6 +147,8 @@ class VideoStream(
     private var windowBytes = 0L
     private var windowFrames = 0
     private var calm = 0
+    private var tight = 0 // seconds in a row the link held frames back without delivering faster
+    private val held = ArrayDeque<Double>() // share of each of the last seconds spent suspended
 
     private fun mbps(v: Double) = (v * 1e6).toInt().coerceIn(MIN_BITRATE, 120_000_000)
 
@@ -337,6 +346,7 @@ class VideoStream(
     private fun sentFrame(size: Int) {
         val now = System.nanoTime()
         synchronized(fc) {
+            if (sent == acked) cleanAt = now
             sent++
             val i = (sent % RING).toInt()
             sendTimes[i] = now
@@ -423,10 +433,8 @@ class VideoStream(
                     return
                 }
                 probingSince = 0L
-                probeAt = now + PROBE_EVERY
             }
-            if (inflight == 0L && now >= probeAt) probeAt = now + PROBE_EVERY // drained anyway
-            if (known && inflight > 0 && now >= probeAt) {
+            if (known && inflight > 0 && now - cleanAt >= PROBE_EVERY) {
                 probingSince = now
                 setSuspended(true, now)
                 return
@@ -455,12 +463,19 @@ class VideoStream(
             val frac = susp.toDouble() / span
             val goodput = windowBytes * 8.0 * SEC / span
             var next = bitrate
-            if (acks && frac > 0.04) {
+            // fastest delivery in the last 2-4 s, bits/s (what got through, before the first samples)
+            val peak = (max(bwMax[0], bwMax[1]) * 8).takeIf { it > 0 } ?: goodput
+            held.addLast(frac)
+            if (held.size > 4) held.removeFirst()
+            tight = if (frac > 0.25 && peak < 1.15 * bitrate) tight + 1 else 0
+            if (acks && tight >= 2) {
                 calm = 0
-                next = max(MIN_BITRATE, max(bitrate / 2, min((bitrate * 0.8).toInt(), (goodput * 0.9).toInt())))
-            } else if (acks) {
+                next = max(MIN_BITRATE, max(bitrate / 2, min((bitrate * 0.85).toInt(), (peak * 0.85).toInt())))
+            } else if (acks && tight == 0) {
                 calm++
-                if (calm >= 2 && bitrate < target) next = min(target, (bitrate * 1.15).toInt() + 300_000)
+                if (calm >= 2 && bitrate < target && held.average() < 0.1 && goodput >= 0.5 * bitrate) {
+                    next = min(target, (bitrate * 1.15).toInt() + 300_000)
+                }
             }
             if (!acks) next = target
             if (next != bitrate && abs(next - bitrate) > bitrate / 25) {

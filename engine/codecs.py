@@ -26,10 +26,13 @@ def scaled_size(w: int, h: int, max_h: int) -> tuple[int, int]:
     return max(2, w - (w % 2)), max(2, h - (h % 2))  # H.264 needs even dimensions
 
 
-# name, pix_fmt when not scaling, pix_fmt when scaling, options
+# name, pix_fmt when not scaling, pix_fmt when scaling, options.
+# NVENC runs VBR capped at the bitrate: as sharp as CBR, but CBR pads every frame
+# to its full share of the bitrate (filler data), so a still screen would still
+# cost the whole bitrate on the link.
 _H264_CANDIDATES = [
     ("h264_nvenc", "bgra", "nv12",
-     {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "cbr", "bf": "0",
+     {"preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "vbr", "bf": "0",
       "forced-idr": "1", "profile": "high"}),
     ("h264_amf", "nv12", "nv12", {"usage": "ultralowlatency", "quality": "speed", "rc": "cbr",
                                   "bf": "0"}),
@@ -40,11 +43,20 @@ _H264_CANDIDATES = [
     ("h264_mf", "nv12", "nv12", {"scenario": "display_remoting", "hw_encoding": "1"}),
 ]
 
+# Over the internet every bit counts more than a few milliseconds: NVENC's
+# slower preset with a second (full resolution) pass gives a 1.5-4 dB sharper
+# picture at the same bitrate for ~3-4 ms more per 1080p frame.
+_REMOTE_OPTS = {"h264_nvenc": {"preset": "p6", "multipass": "fullres"}}
+
 # Largest frame the rate control may produce, in seconds of bitrate. Encoders
 # default to ~1-2 s, so a keyframe could take a second or two to cross a slow
 # (mobile) link; 0.15 s keeps every frame quick to deliver - the picture
 # sharpens over the next frames instead.
 VBV_SECONDS = 0.15
+
+# Keyframes only when a viewer asks for one (it starts, or its decoder lost
+# track): the stream is reliable, and every keyframe briefly blurs the picture.
+NO_GOP = 1 << 30
 
 
 def _vbv(bitrate: float) -> int:
@@ -56,16 +68,19 @@ _probed = False
 _probe_lock = threading.Lock()
 
 
-def _open_codec(name, pix_fmt, opts, w, h, fps, bitrate):
+def _open_codec(name, pix_fmt, opts, w, h, fps, bitrate, gop=None):
     import av  # type: ignore
+    gop = int(gop or int(fps) * 10)
     ctx = av.CodecContext.create(name, "w")
     ctx.width, ctx.height, ctx.pix_fmt = w, h, pix_fmt
     ctx.time_base = fractions.Fraction(1, 1000)
     ctx.framerate = fractions.Fraction(int(fps), 1)
     ctx.bit_rate = int(bitrate)
-    ctx.gop_size = int(fps) * 10
+    if opts.get("rc") == "vbr":
+        ctx.max_bit_rate = int(bitrate)
+    ctx.gop_size = min(gop, 1 << 30)
     ctx.max_b_frames = 0
-    ctx.options = {**opts, "g": str(int(fps) * 10), "bufsize": str(_vbv(bitrate))}
+    ctx.options = {**opts, "g": str(gop), "bufsize": str(_vbv(bitrate))}
     ctx.open()
     return ctx
 
@@ -98,7 +113,7 @@ def pick_h264_encoder():
 class H264Encoder:
     codec = "h264"
 
-    def __init__(self, src_w: int, src_h: int, w: int, h: int, fps: int, bitrate: float):
+    def __init__(self, src_w: int, src_h: int, w: int, h: int, fps: int, bitrate: float, remote: bool = False):
         import av  # type: ignore
         self._av = av
         picked = pick_h264_encoder()
@@ -108,15 +123,21 @@ class H264Encoder:
         self.size = (w, h)
         self._scale = (src_w, src_h) != (w, h)
         self._pix = pix_scaled if self._scale else pix_native
-        self._ctx = _open_codec(self.name, self._pix, opts, w, h, fps, bitrate)
+        self._gop = None
+        if remote and self.name in _REMOTE_OPTS:
+            opts = {**opts, **_REMOTE_OPTS[self.name]}
+            self._gop = NO_GOP
+        self._ctx = _open_codec(self.name, self._pix, opts, w, h, fps, bitrate, self._gop)
         self._opts = opts
         self._fps = fps
         self.bitrate = bitrate
         self._t0 = time.perf_counter()
         self._force_key = True
+        self.keyframe_out = False  # the last encode() made a keyframe
 
     def set_bitrate(self, bitrate: float):
-        """Live bitrate change: NVENC reconfigures in place, others are reopened."""
+        """Live bitrate change. Every change starts over with a keyframe (NVENC
+        reconfigures with one, the others are reopened), so change it rarely."""
         bitrate = int(bitrate)
         if bitrate == int(self.bitrate):
             return
@@ -133,7 +154,8 @@ class H264Encoder:
             self._ctx.close()
         except Exception:  # noqa: BLE001
             pass
-        self._ctx = _open_codec(self.name, self._pix, self._opts, self.size[0], self.size[1], self._fps, bitrate)
+        self._ctx = _open_codec(self.name, self._pix, self._opts, self.size[0], self.size[1], self._fps, bitrate,
+                                self._gop)
         self._force_key = True
 
     def request_keyframe(self):
@@ -162,10 +184,14 @@ class H264Encoder:
             frame = frame.reformat(width=self.size[0], height=self.size[1], format=self._pix,
                                    interpolation="BILINEAR")
         frame.pts = int((time.perf_counter() - self._t0) * 1000)
-        if self._force_key:
-            frame.pict_type = self._av.video.frame.PictureType.I
-            self._force_key = False
-        return [bytes(p) for p in self._ctx.encode(frame)]
+        # Set either way: the frames are reused, and one still marked I from an earlier
+        # keyframe would make every third frame a keyframe (a blurred, oversized picture).
+        types = self._av.video.frame.PictureType
+        frame.pict_type = types.I if self._force_key else types.NONE
+        self._force_key = False
+        pkts = self._ctx.encode(frame)
+        self.keyframe_out = any(p.is_keyframe for p in pkts)
+        return [bytes(p) for p in pkts]
 
     def close(self):
         try:
