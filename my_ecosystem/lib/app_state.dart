@@ -179,35 +179,60 @@ class AppState extends ChangeNotifier {
       ui.mode == 'remote' ? NetRoute.remote : (ui.localKind == 'wired' ? NetRoute.wired : NetRoute.wireless);
 
   /// Reachable with the selected mode only: Local and Remote are separate.
-  bool available(String id, [NetRoute? route]) => switch (route ?? selectedRoute) {
-        NetRoute.wired => isWired(id),
-        NetRoute.wireless => isWireless(id) || reach[id] == true,
-        NetRoute.remote => isRemoteOnline(id) || hasTunnel(id),
-      };
+  bool available(String id, [NetRoute? route]) {
+    final r = route ?? selectedRoute;
+    return switch (r) {
+      NetRoute.wired => isWired(id),
+      // [reach] holds the last check of the selected route only
+      NetRoute.wireless => isWireless(id) || (r == selectedRoute && reach[id] == true),
+      NetRoute.remote => isRemoteOnline(id) || hasTunnel(id),
+    };
+  }
 
   /// The proxy always uses exactly the selected route.
   String? routeFor(String id) => selectedRoute.name;
 
   /// Pull-to-refresh: rescan the LAN / USB, ping remote presence and test
   /// every paired device on the selected route, so the status is real.
-  Future<void> refresh() async {
-    if (refreshing) return;
+  ///
+  /// A check takes a while (up to 6 s per device that doesn't answer). One already
+  /// running for the selected route is shared; one for a route since left is
+  /// overtaken, and its results are dropped.
+  Future<void> refresh() {
+    final route = selectedRoute;
+    final running = _refreshing;
+    if (running != null && _refreshRoute == route) return running;
+    final gen = ++_refreshGen;
+    _refreshRoute = route;
     refreshing = true;
     notifyListeners();
+    return _refreshing = _check(route, gen);
+  }
+
+  Future<void>? _refreshing;
+  NetRoute? _refreshRoute;
+  int _refreshGen = 0;
+
+  Future<void> _check(NetRoute route, int gen) async {
     try {
       await node.call('scan');
-      if (ui.mode == 'remote') {
+      if (route == NetRoute.remote) {
         await remote?.refresh();
       } else {
-        final r = await node.call('probeAll', {'route': selectedRoute.name}) as Map;
-        reach
-          ..clear()
-          ..addAll(r.cast<String, bool>());
+        final r = await node.call('probeAll', {'route': route.name}) as Map;
+        if (gen == _refreshGen) {
+          reach
+            ..clear()
+            ..addAll(r.cast<String, bool>());
+        }
       }
     } catch (_) {
     } finally {
-      refreshing = false;
-      notifyListeners();
+      if (gen == _refreshGen) {
+        _refreshing = null;
+        refreshing = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -415,11 +440,21 @@ class AppState extends ChangeNotifier {
     ui.mode = mode;
     if (localKind != null) ui.localKind = localKind;
     reach.clear();
-    await saveUi();
-    await node.call('route', {'route': selectedRoute.name});
-    unawaited(refresh());
+    notifyListeners(); // the switch and every device card follow at once
+    unawaited(saveUi());
+    try {
+      await node.call('route', {'route': selectedRoute.name});
+    } catch (_) {}
+    unawaited(refresh()); // also scans
     if (mode == 'remote') remote?.pingAll();
-    if (mode == 'local') unawaited(node.call('scan'));
+  }
+
+  /// Turns Remote (connections over the internet) on or off on this device.
+  Future<void> setRemoteEnabled(bool on) async {
+    ui.remote.enabled = on;
+    notifyListeners();
+    await updateRemoteSettings();
+    notifyListeners();
   }
 
   Future<void> updateRemoteSettings() async {

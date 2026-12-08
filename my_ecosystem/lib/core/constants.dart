@@ -48,10 +48,24 @@ class PacketType {
 enum NetRoute { wired, wireless, remote }
 
 extension NetRouteName on NetRoute {
+  /// What the app calls the route.
+  String get title => switch (this) {
+        NetRoute.wired => 'Wired',
+        NetRoute.wireless => 'Local',
+        NetRoute.remote => 'Remote',
+      };
+
+  /// What it runs over.
+  String get means => switch (this) {
+        NetRoute.wired => 'USB cable',
+        NetRoute.wireless => 'Wi-Fi / hotspot',
+        NetRoute.remote => 'Internet',
+      };
+
   String get label => switch (this) {
         NetRoute.wired => 'Wired (USB)',
-        NetRoute.wireless => 'Wireless (Wi-Fi)',
-        NetRoute.remote => 'Remote (Internet)',
+        NetRoute.wireless => 'Local (Wi-Fi)',
+        NetRoute.remote => 'Remote (internet)',
       };
 }
 

@@ -28,7 +28,7 @@ Pair two devices once. After that they find each other on their own, and a phone
 
 ## Features
 
-- **Three connection modes, kept separate:** Local · Wired (USB), Local · Wireless (same Wi-Fi or hotspot), and Remote (internet, peer-to-peer).
+- **Three ways to connect, kept separate:** Local (same Wi-Fi or hotspot), Wired (USB cable) and Remote (internet, peer-to-peer).
 - **Screens inside the app window** on the PC, decoded on the GPU. Open several devices as tabs or side by side.
 - **Low latency on any link:** every frame is acknowledged. When the network falls behind, the sender skips frames instead of letting them pile up, and lowers the bitrate to what the link carries. The live round-trip time is shown in the viewer.
 - **Direct access** for phones: no "Start now" prompt, real multi-touch and keys, and the phone's own screen can stay off.
@@ -63,8 +63,8 @@ The device now appears under **My devices** on both sides. Pairing works both wa
 
 Every time the app opens, it asks how to connect:
 
-- **Local → Wired (USB):** the PC sets up `adb reverse` / `adb forward` for every phone with USB debugging on. Lowest latency, no Wi-Fi needed. The Windows build bundles adb.
-- **Local → Wireless:** devices on the same Wi-Fi or hotspot find each other automatically. 5 GHz Wi-Fi is best.
+- **Local:** devices on the same Wi-Fi or hotspot find each other automatically. 5 GHz Wi-Fi is best.
+- **Wired:** a USB cable. The PC sets up `adb reverse` / `adb forward` for every phone with USB debugging on. Lowest latency, no Wi-Fi needed. The Windows build bundles adb.
 - **Remote:** works anywhere, as long as both devices have internet. Devices find each other through public MQTT brokers, then connect **peer-to-peer** with WebRTC. Some networks block peer-to-peer (strict campus or office firewalls, some mobile carriers); on those, add a free TURN relay in *Settings → Remote* on both devices.
 
 ## Direct access: control a phone you can't reach
@@ -74,7 +74,7 @@ Plug the paired phone into the PC **once** (USB debugging on, Ecosystem running 
 - **No "Start now" prompt.** The PC grants screen capture once, and that lasts across restarts.
 - **Real touch and keys:** multi-touch, held keys, fast typing.
 - **The phone's own screen can stay off** while you use it (the ⊘ button in the PC viewer). A sleeping phone wakes up for the session and goes back to sleep afterwards.
-- **No cable needed afterwards:** it works over Wi-Fi and Remote too.
+- **No cable needed afterwards:** it works over Local and Remote too.
 
 The full direct mode lasts until the phone restarts; plug it in once after a restart to turn it back on. Until then, screen sharing still starts without a prompt, and input falls back to the Accessibility service, which the PC also switches on.
 
@@ -234,7 +234,7 @@ ecosystem_ai/
 - **A device shows "Not on this network":** both devices need the same network with client isolation off (campus and guest Wi-Fi often isolate clients), and Windows Firewall must allow Ecosystem. Otherwise use a phone hotspot, Wired, or Remote.
 - **Wired shows nothing:** turn on USB debugging and accept "Allow USB debugging?" on the phone. `adb devices` should list it.
 - **Remote can't connect peer-to-peer:** add a TURN server in *Settings → Remote* on both devices.
-- **Remote feels slow:** on the phone open *More → Show stats*. *input* and *video* are the app's round trips; the last line is the network path and its own round trip (the PC also writes it to `%APPDATA%\Ecosystem\Ecosystem\remote.log`). If the network round trip is already high, or the path is relayed, the network is the limit. If the PC gets its internet from the same phone's hotspot, use **Local → Wireless** instead: Remote would loop through the mobile network and back. Over a mobile connection keep *Compatibility mode (JPEG)* off unless the picture stays black without it: H.264 needs several times less data for the same sharpness, so it stays sharper and smoother on a slow link.
+- **Remote feels slow:** on the phone open *More → Show stats*. *input* and *video* are the app's round trips; the last line is the network path and its own round trip (the PC also writes it to `%APPDATA%\Ecosystem\Ecosystem\remote.log`). If the network round trip is already high, or the path is relayed, the network is the limit. If the PC gets its internet from the same phone's hotspot, use **Local** instead: Remote would loop through the mobile network and back. Over a mobile connection keep *Compatibility mode (JPEG)* off unless the picture stays black without it: H.264 needs several times less data for the same sharpness, so it stays sharper and smoother on a slow link.
 - **The phone asks "Start now":** plug it into the PC once with Ecosystem running ([Direct access](#direct-access-control-a-phone-you-cant-reach)).
 - **Touches don't work on a Xiaomi phone:** enable *USB debugging (Security settings)* in Developer options.
 - **The PC picture stays black on a phone:** open *More* and turn on *Compatibility mode (JPEG)*.

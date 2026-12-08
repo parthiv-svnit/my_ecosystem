@@ -290,7 +290,7 @@ class ScreenSession extends ChangeNotifier {
   String get statsLine {
     if (status != null || error != null) return '';
     final parts = <String>[
-      if (route.isNotEmpty) NetRoute.values.where((r) => r.name == route).map((r) => r.label).firstOrNull ?? route,
+      if (route.isNotEmpty) NetRoute.values.where((r) => r.name == route).map((r) => r.title).firstOrNull ?? route,
       '${fps.round()} fps',
       '${(kbps / 1000).toStringAsFixed(1)} Mbps',
       if (videoRttMs >= 0) '$videoRttMs ms' else if (rttMs >= 0) '$rttMs ms',

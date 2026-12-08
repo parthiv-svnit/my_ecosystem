@@ -34,7 +34,7 @@ class ChannelError implements Exception {
     final parts = reply.split(' ');
     final code = parts.length > 1 ? parts[1] : reply;
     return switch (code) {
-      'unreachable' => 'Can’t reach the device. Is it on, running Ecosystem and connected (same Wi-Fi / USB / internet)?',
+      'unreachable' => 'Can’t reach the device this way. Is it on and running Ecosystem? Or try Local, Wired or Remote.',
       'unpaired' => 'This device isn’t paired anymore. Pair it again.',
       'bad_auth' => 'Authentication failed. Unpair and pair the devices again.',
       'no_engine' => 'Screen sharing isn’t running on that device.',
