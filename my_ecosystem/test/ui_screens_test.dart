@@ -4,6 +4,7 @@
 // To look at them, render with real fonts into a folder:
 //   ECO_SHOTS=<folder> flutter test test/ui_screens_test.dart
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -15,12 +16,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ecosystem/app_state.dart';
 import 'package:my_ecosystem/core/constants.dart';
 import 'package:my_ecosystem/core/node/isolate.dart';
+import 'package:my_ecosystem/core/quickdrop.dart';
 import 'package:my_ecosystem/ui/components.dart';
 import 'package:my_ecosystem/ui/files_screen.dart';
+import 'package:my_ecosystem/ui/find_screen.dart';
 import 'package:my_ecosystem/ui/home_screen.dart';
+import 'package:my_ecosystem/ui/media_preview.dart';
 import 'package:my_ecosystem/ui/pairing.dart';
+import 'package:my_ecosystem/ui/quickdrop_screen.dart';
 import 'package:my_ecosystem/ui/theme.dart';
 import 'package:my_ecosystem/ui/viewer/desktop_viewer.dart';
+import 'package:my_ecosystem/ui/viewer/dex_pad_screen.dart';
+import 'package:my_ecosystem/ui/webcam_screen.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Stands in for the node isolate: answers the calls the screens make on their own.
@@ -80,6 +88,19 @@ class _FakeNode implements NodeHandle {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// A file on "the phone", read from memory (what a preview asks for is noted).
+class _MemFile extends RemoteFile {
+  _MemFile(String path, this.data) : super(peerId: 'p1', path: path, name: path.split('/').last, size: data.length);
+  final Uint8List data;
+  final asked = <(int, int)>[];
+
+  @override
+  Stream<Uint8List> range(int off, int len) async* {
+    asked.add((off, len));
+    yield Uint8List.sublistView(data, off, off + len);
+  }
+}
+
 const _shotKey = ValueKey('shot');
 final _shots = Platform.environment['ECO_SHOTS'] ?? '';
 
@@ -88,12 +109,23 @@ Future<void> _seed({bool sessions = false}) async {
   final app = AppState.instance
     ..node = _FakeNode()
     ..ready = true
+    ..appVersion = '1.0.0'
     ..debugPrefs = await SharedPreferences.getInstance();
   app.ui
     ..mode = 'local'
     ..localKind = 'wireless';
   app.reach.clear();
   app.selected.clear();
+  app.hostStatus = {};
+  app.ui
+    ..webcamPeer = null
+    ..webcamFacing = 'front'
+    ..webcamMirror = false
+    ..webcamTurn = 0;
+  app.webcam = const {'state': 'off'};
+  app.webcamInfo = const {};
+  app.micPeer = null;
+  app.micState = const {};
   app.state = {
     'me': {'id': 'me', 'name': 'Studio PC', 'platform': 'windows', 'fp': 'ab12cd34ef56'},
     'peers': [
@@ -244,6 +276,15 @@ void main() {
       HomeScreen.page.value = 0;
       await _render(tester, '${tag}_devices', form, () => const HomeScreen(), then: () async {
         expect(find.text('Pixel 8 Pro'), findsWidgets);
+        // every card's Connect button shows its whole word, not "Conn…" (measured with
+        // the real fonts only: the test font's square letters are far wider)
+        final connect = find.text('Connect');
+        expect(connect, findsWidgets);
+        if (_shots.isNotEmpty) {
+          for (final e in connect.evaluate()) {
+            expect((e.renderObject! as RenderParagraph).didExceedMaxLines, isFalse);
+          }
+        }
       });
     });
 
@@ -258,7 +299,7 @@ void main() {
       HomeScreen.page.value = 2;
       await _render(tester, '${tag}_settings', form, () => const HomeScreen(), then: () async {
         // the whole page lays out, down to the bottom
-        await tester.scrollUntilVisible(find.textContaining('protocol v'), 300,
+        await tester.scrollUntilVisible(find.text('Ecosystem 1.0.0'), 300,
             scrollable: find.byType(Scrollable).last);
         await tester.pump(const Duration(milliseconds: 500));
         await _save(tester, '${tag}_settings_end');
@@ -339,6 +380,37 @@ void main() {
     });
   });
 
+  testWidgets('F11 leaves DeX full screen, even with the keyboard on the picture (desktop viewer)', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const window = MethodChannel('window_manager');
+    final full = <Object?>[];
+    messenger.setMockMethodCallHandler(window, (call) async {
+      if (call.method == 'setFullScreen') full.add((call.arguments as Map)['isFullScreen']);
+      return null;
+    });
+    try {
+      final peer = AppState.instance.peers.firstWhere((p) => p.id == 'p1');
+      await _render(tester, 'desktop_dex_fullscreen', _Form.desktop,
+          () => DesktopViewerScreen(peers: [peer], dex: true), then: () async {
+        await tester.tap(find.byTooltip('Full screen (F11)'));
+        await tester.pump();
+        expect(full, [true]);
+        expect(find.byTooltip('Back to devices'), findsNothing); // the picture only
+
+        // F11 isn't sent to the phone: it leaves full screen, and enters it again
+        await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+        await tester.pump();
+        expect(full, [true, false]);
+        expect(find.byTooltip('Back to devices'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.f11);
+        await tester.pump();
+        expect(full, [true, false, true]);
+      });
+    } finally {
+      messenger.setMockMethodCallHandler(window, null);
+    }
+  });
+
   testWidgets('a phone screen is shown as a phone (desktop viewer)', (tester) async {
     final s = ScreenSession(PeerView({'id': 'p1', 'name': 'Pixel 8 Pro', 'platform': 'android'}))
       ..status = 'Tap “Start now” on Pixel 8 Pro to share its screen.';
@@ -411,6 +483,250 @@ void main() {
       });
     });
   }
+
+  for (final form in [_Form.desktop, _Form.phone]) {
+    testWidgets('find a phone: its last known place while it is out of reach (${form.name})', (tester) async {
+      final app = AppState.instance;
+      await app.saveLastLocation('p1', {
+        'lat': 23.0225,
+        'lng': 72.5714,
+        'acc': 12.0,
+        'time': DateTime.now().subtract(const Duration(minutes: 7)).millisecondsSinceEpoch,
+        'provider': 'gps',
+      });
+      final peer = app.peers.firstWhere((p) => p.id == 'p1');
+      await _render(tester, '${form.name}_find', form, () => FindScreen(peer: peer), then: () async {
+        expect(find.text('Find Pixel 8 Pro'), findsOneWidget);
+        expect(find.text('23.022500, 72.571400'), findsOneWidget);
+        expect(find.text('Last known'), findsOneWidget);
+        expect(find.text('Open in Maps'), findsOneWidget);
+        await tester.scrollUntilVisible(find.text('Microphone'), 300, scrollable: find.byType(Scrollable).last);
+        await tester.pump();
+        await _save(tester, '${form.name}_find_end');
+      });
+    });
+  }
+
+  for (final form in [_Form.desktop, _Form.phone]) {
+    testWidgets('QuickDrop: a QR code and address for any browser on the network (${form.name})', (tester) async {
+      final dir = (await tester.runAsync(() => Directory.systemTemp.createTemp('qd_ui')))!;
+      final photo = File('${dir.path}/IMG_20261207_181512.jpg');
+      final notes = File('${dir.path}/notes.txt');
+      await tester.runAsync(() async {
+        await photo.writeAsBytes(List.filled(4096, 7));
+        await notes.writeAsString('hello');
+      });
+      try {
+        await _render(tester, '${form.name}_quickdrop', form, () => QuickDropScreen(paths: [photo.path, notes.path]),
+            then: () async {
+          // the server starts and this device's addresses are looked up for real
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 800)));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(QuickDrop.instance.running, isTrue);
+          expect(find.text('IMG_20261207_181512.jpg'), findsOneWidget);
+          expect(find.text('SHARED (2)'), findsOneWidget);
+          if (QuickDrop.instance.addresses.isNotEmpty) {
+            expect(find.byType(QrImageView), findsOneWidget);
+            expect(find.text('${QuickDrop.instance.addresses.first}:${QuickDrop.instance.port}'), findsOneWidget);
+          }
+          await _save(tester, '${form.name}_quickdrop');
+        });
+        expect(QuickDrop.instance.running, isFalse); // leaving the page stops sharing
+      } finally {
+        await tester.runAsync(() => dir.delete(recursive: true));
+      }
+    });
+  }
+
+  testWidgets('swiping the device list sideways switches Local / Wired / Remote (phone)', (tester) async {
+    final app = AppState.instance;
+    HomeScreen.page.value = 0;
+    await _render(tester, 'phone_swipe', _Form.phone, () => const HomeScreen(), then: () async {
+      Future<void> swipe(double dx) async {
+        await tester.fling(find.textContaining('MY DEVICES'), Offset(dx, 0), 1200);
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+      }
+
+      expect(app.selectedRoute, NetRoute.wireless);
+      await swipe(-260); // to the left: the next route
+      expect(app.selectedRoute, NetRoute.wired);
+      await swipe(-260);
+      expect(app.selectedRoute, NetRoute.remote);
+      await swipe(-260); // nothing after Remote: stays
+      expect(app.selectedRoute, NetRoute.remote);
+      await swipe(260); // and back
+      expect(app.selectedRoute, NetRoute.wired);
+      // a short slow nudge springs back
+      final g = await tester.startGesture(tester.getCenter(find.textContaining('MY DEVICES')));
+      for (var i = 0; i < 6; i++) {
+        await g.moveBy(const Offset(-8, 0));
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+      await g.up();
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(app.selectedRoute, NetRoute.wired);
+      expect(tester.getTopLeft(find.textContaining('MY DEVICES')).dx, lessThan(40)); // back in place
+    });
+    app.chooseMode('local', localKind: 'wireless');
+  });
+
+  testWidgets('a mouse drag on the device list doesn’t switch the route (desktop)', (tester) async {
+    final app = AppState.instance;
+    HomeScreen.page.value = 0;
+    await _render(tester, 'desktop_swipe', _Form.desktop, () => const HomeScreen(), then: () async {
+      final g = await tester.startGesture(tester.getCenter(find.textContaining('MY DEVICES')),
+          kind: ui.PointerDeviceKind.mouse);
+      for (var i = 0; i < 10; i++) {
+        await g.moveBy(const Offset(-40, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await g.up();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(app.selectedRoute, NetRoute.wireless);
+    });
+  });
+
+  testWidgets('the mouse wheel scrolls a centred page from its side margins (desktop)', (tester) async {
+    HomeScreen.page.value = 2;
+    await _render(tester, 'desktop_settings_margin', _Form.desktop, () => const HomeScreen(), then: () async {
+      final header = find.text('This device, sharing, connections and the picture.');
+      final area = tester.getRect(find.ancestor(of: header, matching: find.byType(CenteredListView)));
+      final pos = tester.state<ScrollableState>(find.ancestor(of: header, matching: find.byType(Scrollable)).first).position;
+      expect(pos.pixels, 0);
+      // beside the 780-wide column, not on it
+      final margin = Offset(area.right - 20, area.center.dy);
+      expect(margin.dx, greaterThan(area.center.dx + 780 / 2));
+      final mouse = TestPointer(1, ui.PointerDeviceKind.mouse);
+      await tester.sendEventToBinding(mouse.hover(margin));
+      await tester.sendEventToBinding(mouse.scroll(const Offset(0, 240)));
+      await tester.pump();
+      expect(pos.pixels, greaterThan(0));
+    });
+    HomeScreen.page.value = 0;
+  });
+
+  for (final form in [_Form.desktop, _Form.smallWindow]) {
+    testWidgets('a phone as this PC’s webcam and microphone (${form.name})', (tester) async {
+      final app = AppState.instance;
+      final peer = app.peers.firstWhere((p) => p.id == 'p1');
+      await _render(tester, '${form.name}_webcam', form, () => WebcamScreen(peer: peer), then: () async {
+        expect(find.text('Pixel 8 Pro as webcam'), findsOneWidget);
+        expect(find.text('Needs a virtual audio cable'), findsOneWidget); // no VB-CABLE on this PC
+        expect(find.text('Front'), findsNothing);
+
+        await tester.tap(find.text('Use as this PC’s camera'));
+        await tester.pump();
+        await tester.pump();
+        expect(app.ui.webcamPeer, 'p1');
+        expect(find.textContaining('Pick “Ecosystem Camera” in a site or app'), findsOneWidget);
+        expect(find.text('Front'), findsOneWidget);
+
+        app.webcam = {'state': 'live', 'fps': 30};
+        app.webcamInfo = {'camera': true, 'cable': 'CABLE Input (VB-Audio Virtual Cable)'};
+        await app.saveUi(); // tells the screen
+        await tester.pump();
+        expect(find.text('Live in an app here · 30 fps'), findsOneWidget);
+        expect(find.text('Use as this PC’s microphone'), findsOneWidget);
+        expect(find.textContaining('into CABLE Input (VB-Audio Virtual Cable)'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 400)); // the switch slides over
+        await _save(tester, '${form.name}_webcam_on');
+
+        await tester.tap(find.text('Turn (0°)'));
+        await tester.pump();
+        await tester.pump();
+        expect(app.ui.webcamTurn, 90);
+        expect(find.text('Turn (90°)'), findsOneWidget);
+      });
+    });
+  }
+
+  testWidgets('a photo straight from the phone, without downloading it (desktop)', (tester) async {
+    final peer = AppState.instance.peers.firstWhere((p) => p.id == 'p1');
+    final png = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+    final items = [
+      _MemFile('/storage/emulated/0/DCIM/IMG_20261207_181512.jpg', png),
+      _MemFile('/storage/emulated/0/DCIM/Trip to Goa.mp4', Uint8List(16)),
+    ];
+    await _render(tester, 'desktop_preview', _Form.desktop,
+        () => MediaPreviewScreen(peer: peer, items: items, index: 0), then: () async {
+      expect(find.text('IMG_20261207_181512.jpg'), findsOneWidget);
+      expect(find.textContaining('1 of 2 · '), findsOneWidget);
+      expect(find.byTooltip('Download'), findsOneWidget);
+      // a mouse can't swipe: arrows to the next one (none back from the first)
+      expect(find.byIcon(Icons.chevron_right), findsOneWidget);
+      expect(find.byIcon(Icons.chevron_left), findsNothing);
+      // read straight from the phone, whole and once; the video next to it isn't touched yet
+      expect(items[0].asked, [(0, png.length)]);
+      expect(items[1].asked, isEmpty);
+    });
+  });
+
+  testWidgets('the phone as the trackpad of its own desktop on the PC (phone)', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const native = MethodChannel('ecosystem/native');
+    const nativeEvents = EventChannel('ecosystem/native/events');
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(native, (call) async {
+      calls.add(call);
+      return null; // dexPadOpen: connected
+    });
+    messenger.setMockStreamHandler(nativeEvents, MockStreamHandler.inline(onListen: (_, _) {}));
+    try {
+      await _render(tester, 'phone_dex_pad', _Form.phone, () => const DexPadScreen(), then: () async {
+        expect(calls.map((c) => c.method), contains('dexPadOpen'));
+        await tester.tapAt(const Offset(206, 420));
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(calls.where((c) => c.method == 'dexPadSend').map((c) => c.arguments), contains('CLICK:LEFT'));
+      });
+    } finally {
+      messenger.setMockMethodCallHandler(native, null);
+      messenger.setMockStreamHandler(nativeEvents, null);
+    }
+  });
+
+  testWidgets('settings: find this phone, and why direct access ended (phone)', (tester) async {
+    final app = AppState.instance;
+    app.state['settings'] = {...(app.state['settings'] as Map), 'allowFind': true};
+    app.hostStatus = {
+      'direct': false,
+      'directState': 'restarted',
+      'autoConsent': true,
+      'stayAwake': true,
+      'accessibility': true,
+      'find': {
+        'enabled': true,
+        'location': true,
+        'precise': true,
+        'background': false,
+        'location_on': true,
+        'camera': true,
+        'mic': false,
+        'notifications': true,
+      },
+    };
+    HomeScreen.page.value = 2;
+    await _render(tester, 'phone_settings_find', _Form.phone, () => const HomeScreen(), then: () async {
+      await tester.scrollUntilVisible(find.text('Ended when the phone restarted'), 300,
+          scrollable: find.byType(Scrollable).last);
+      expect(find.text('Keep it after unplugging'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Stay reachable with the screen off'), 300,
+          scrollable: find.byType(Scrollable).last);
+      await tester.drag(find.byType(Scrollable).last, const Offset(0, 420));
+      await tester.pumpAndSettle();
+      await _save(tester, 'phone_settings_direct');
+      await tester.scrollUntilVisible(find.text('Location all the time'), 300, scrollable: find.byType(Scrollable).last);
+      await tester.pump();
+      expect(find.text('Let my paired devices find this phone'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Nobody yet'), 300, scrollable: find.byType(Scrollable).last);
+      await tester.pump();
+      await _save(tester, 'phone_settings_find');
+    });
+  });
 
   testWidgets('viewer controls', (tester) async {
     await _render(tester, 'viewer_controls', _Form.phone, () => const _ViewerControls());
