@@ -137,6 +137,33 @@ class WindowsEngine {
 
   void closeView(String id) => send({'cmd': 'close_view', 'id': id});
 
+  /// Plays a device's sound here: the engine opens its audio channel through the
+  /// node's proxy with [hello] (events: `audio` with this [id]), on the output whose
+  /// name contains [device] (a virtual audio cable), or the default one.
+  void listen(String id, int proxyPort, Map<String, dynamic> hello, {String? device}) =>
+      send({'cmd': 'listen', 'id': id, 'port': proxyPort, 'hello': hello, if (device != null) 'device': device});
+
+  /// A phone as this PC's camera, "Ecosystem Camera" (engine/webcam.py): present while on;
+  /// the phone's camera is opened (`wanted` -> [webcamOpen]) only while an app uses it.
+  void webcam({required String id, required String name, required bool mirror, required int turn}) =>
+      send({'cmd': 'webcam', 'id': id, 'name': name, 'mirror': mirror, 'turn': turn});
+
+  void webcamOpen(int proxyPort, Map<String, dynamic> hello) =>
+      send({'cmd': 'webcam_open', 'port': proxyPort, 'hello': hello});
+
+  void webcamFailed(String message) => send({'cmd': 'webcam_failed', 'message': message});
+
+  /// Reopens the phone's camera (another of its cameras was chosen).
+  void webcamRestart() => send({'cmd': 'webcam_restart'});
+
+  /// [forget]: also out of apps' camera lists.
+  void stopWebcam({bool forget = false}) => send({'cmd': 'stop_webcam', 'forget': forget});
+
+  /// Answers `webcam_info`: whether this build has the camera, and the audio cable's name.
+  void webcamInfo() => send({'cmd': 'webcam_info'});
+
+  void stopListening(String id) => send({'cmd': 'stop_listen', 'id': id});
+
   Future<void> stop() async {
     _stopping = true;
     send({'cmd': 'quit'});
