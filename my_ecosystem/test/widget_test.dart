@@ -43,20 +43,120 @@ class _Rec implements TouchActions {
   void feedback() {}
 
   @override
-  void touch(String action, Offset local) => log.add('touch:$action');
+  void touch(String action, Offset local, [int finger = 0]) => log.add('touch:$action${finger == 0 ? '' : ':$finger'}');
 }
 
 Duration ms(int v) => Duration(milliseconds: v);
 
 void main() {
   group('TouchController (trackpad)', () {
-    test('tap clicks immediately on lift', () {
-      final r = _Rec();
-      final t = TouchController(r);
-      t.down(1, const Offset(100, 100), ms(0));
-      t.up(1, const Offset(101, 100), ms(90));
-      expect(r.log, ['click:left']);
-      t.dispose();
+    test('a tap clicks once the finger hasn’t come back for a moment', () {
+      fakeAsync((async) {
+        final r = _Rec();
+        final t = TouchController(r);
+        t.down(1, const Offset(100, 100), ms(0));
+        t.up(1, const Offset(101, 100), ms(90));
+        expect(r.log, isEmpty); // it might come back to drag
+        async.elapse(TouchController.tapDragWindow);
+        expect(r.log, ['click:left']);
+        t.dispose();
+      });
+    });
+
+    test('tap, then touch again and slide: drag & drop with the left button held, no click', () {
+      fakeAsync((async) {
+        final r = _Rec();
+        final t = TouchController(r);
+        t.down(1, const Offset(100, 100), ms(0));
+        t.up(1, const Offset(100, 100), ms(80));
+        async.elapse(ms(120));
+        t.down(1, const Offset(120, 110), ms(200));
+        t.move(1, const Offset(124, 110), ms(210)); // inside the slop: nothing yet
+        expect(r.log, isEmpty);
+        for (var i = 1; i <= 8; i++) {
+          t.move(1, Offset(120.0 + i * 6, 110), ms(210 + i * 8));
+        }
+        expect(r.log, ['down:left', 'move']);
+        expect(r.mx, closeTo(48, 0.001)); // the travel inside the slop isn't lost
+        t.up(1, const Offset(168, 110), ms(400));
+        async.elapse(ms(1000));
+        expect(r.log, ['down:left', 'move', 'up:left']);
+        t.dispose();
+      });
+    });
+
+    test('tapping twice double-clicks, the clicks spaced for Android', () {
+      fakeAsync((async) {
+        final r = _Rec();
+        final t = TouchController(r);
+        t.down(1, const Offset(100, 100), ms(0));
+        t.up(1, const Offset(100, 100), ms(70));
+        async.elapse(ms(110));
+        t.down(1, const Offset(102, 100), ms(180));
+        t.up(1, const Offset(102, 100), ms(250));
+        expect(r.log, ['click:left']);
+        async.elapse(TouchController.doubleClickGap);
+        expect(r.log, ['click:left', 'click:left']);
+        async.elapse(ms(1000));
+        expect(r.log, ['click:left', 'click:left']);
+        t.dispose();
+      });
+    });
+
+    test('a slide after the moment has passed only moves the cursor', () {
+      fakeAsync((async) {
+        final r = _Rec();
+        final t = TouchController(r);
+        t.down(1, const Offset(100, 100), ms(0));
+        t.up(1, const Offset(100, 100), ms(70));
+        async.elapse(ms(400));
+        t.down(1, const Offset(100, 100), ms(470));
+        for (var i = 1; i <= 5; i++) {
+          t.move(1, Offset(100.0 + i * 6, 100), ms(470 + i * 8));
+        }
+        t.up(1, const Offset(130, 100), ms(600));
+        async.elapse(ms(1000));
+        expect(r.log, ['click:left', 'move']);
+        t.dispose();
+      });
+    });
+
+    test('a tap, then two fingers: its click, then the two-finger gesture', () {
+      fakeAsync((async) {
+        final r = _Rec();
+        final t = TouchController(r);
+        t.down(1, const Offset(100, 100), ms(0));
+        t.up(1, const Offset(100, 100), ms(70));
+        async.elapse(ms(100));
+        t.down(1, const Offset(100, 100), ms(170));
+        t.down(2, const Offset(160, 100), ms(180));
+        t.up(1, const Offset(100, 100), ms(240));
+        t.up(2, const Offset(160, 100), ms(250));
+        async.elapse(ms(1000));
+        expect(r.log, ['click:left', 'click:right']);
+        t.dispose();
+      });
+    });
+
+    test('closing the screen mid-drag lets go of the button; a waiting click is dropped', () {
+      fakeAsync((async) {
+        final r = _Rec();
+        final t = TouchController(r);
+        t.down(1, const Offset(100, 100), ms(0));
+        t.up(1, const Offset(100, 100), ms(70));
+        t.down(1, const Offset(100, 100), ms(150));
+        t.move(1, const Offset(140, 100), ms(170));
+        t.dispose();
+        expect(r.log, ['down:left', 'move', 'up:left']);
+
+        final r2 = _Rec();
+        final t2 = TouchController(r2);
+        t2.down(1, const Offset(100, 100), ms(0));
+        t2.up(1, const Offset(100, 100), ms(70));
+        t2.dispose();
+        async.elapse(ms(1000));
+        expect(r2.log, isEmpty);
+      });
     });
 
     test('drag moves the cursor without clicking, travel is preserved', () {
@@ -158,6 +258,27 @@ void main() {
     t.move(1, const Offset(30, 10), ms(20));
     t.up(1, const Offset(30, 10), ms(40));
     expect(r.log, ['touch:down', 'touch:move', 'touch:up']);
+    t.dispose();
+  });
+
+  test('a phone host gets every finger: a pinch arrives as a pinch, numbers are reused', () {
+    final r = _Rec();
+    final t = TouchController(r)
+      ..mode = TouchMode.direct
+      ..passthrough = true;
+    t.down(7, const Offset(100, 100), ms(0));
+    t.down(8, const Offset(200, 100), ms(5));
+    t.move(7, const Offset(80, 100), ms(20));
+    t.move(8, const Offset(220, 100), ms(21));
+    t.up(7, const Offset(80, 100), ms(40)); // the first finger lifts, the second stays
+    t.down(9, const Offset(50, 50), ms(60)); // a new finger takes the free number
+    t.cancel(8, ms(70));
+    t.up(9, const Offset(50, 50), ms(80));
+    expect(r.log, [
+      'touch:down', 'touch:down:1', 'touch:move', 'touch:move:1', 'touch:up', 'touch:down', 'touch:cancel:1',
+      'touch:up',
+    ]);
+    expect(t.isActive, isFalse);
     t.dispose();
   });
 

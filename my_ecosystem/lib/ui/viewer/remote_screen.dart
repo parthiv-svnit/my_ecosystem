@@ -18,6 +18,8 @@ import '../widgets.dart';
 import 'channels.dart';
 import 'cursor.dart';
 import 'keyboard.dart';
+import 'phone_hints.dart';
+import 'sound.dart';
 import 'touch_controller.dart';
 
 Rect fitContain(Size viewport, Size video) {
@@ -106,6 +108,14 @@ class _RemoteScreenState extends State<RemoteScreen>
   String _kbLast = _sentinel;
   String? _lastClip;
 
+  // what the device says about itself (a phone: its input, direct access, sound)
+  PhoneAbout _about = const PhoneAbout();
+  String? _inputHint;
+
+  // its sound, played on this phone
+  late final DeviceSound _sound = DeviceSound(widget.peer)..addListener(_soundChanged);
+  String? _soundNote;
+
   @override
   void initState() {
     super.initState();
@@ -117,6 +127,7 @@ class _RemoteScreenState extends State<RemoteScreen>
       SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
     }
     if (s.keepScreenOn) AndroidBridge.keepScreenOn(true);
+    AndroidBridge.viewing(true);
     _kbFocus.addListener(() => setState(() {}));
     _connect();
   }
@@ -127,7 +138,10 @@ class _RemoteScreenState extends State<RemoteScreen>
     WidgetsBinding.instance.removeObserver(this);
     _retry?.cancel();
     _pointerTimer?.cancel();
+    _touchTimer?.cancel();
     _closeAll();
+    _sound.dispose();
+    _claimSound(false);
     _follow.dispose();
     _touch.dispose();
     _cursor.dispose();
@@ -137,6 +151,7 @@ class _RemoteScreenState extends State<RemoteScreen>
     _kb.dispose();
     _kbFocus.dispose();
     AndroidBridge.keepScreenOn(false);
+    AndroidBridge.viewing(false);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations([]);
     super.dispose();
@@ -177,7 +192,7 @@ class _RemoteScreenState extends State<RemoteScreen>
       _screenW = (ctl.info['screen_w'] as num?)?.toInt() ?? _screenW;
       _screenH = (ctl.info['screen_h'] as num?)?.toInt() ?? _screenH;
       _cursor.epsilon = 2.5 / math.max(1, math.min(_screenW, _screenH));
-      _noteInput(ctl.info['input']);
+      _noteAbout(ctl.info);
       _subs.add(lines(ctl.stream).listen(_onControlLine,
           onDone: () => _lost('Connection closed'), onError: (Object e) => _lost('Connection lost')));
       if (pcHost) {
@@ -200,7 +215,7 @@ class _RemoteScreenState extends State<RemoteScreen>
       if (mounted) setState(() => _status = null);
     } on ChannelError catch (e) {
       if (stale()) return;
-      final permanent = e.reply.contains('unpaired') || e.reply.contains('bad_auth');
+      final permanent = e.permanent;
       _lost(e.friendly, retry: !permanent);
     } on TimeoutException {
       if (!stale()) _lost('${widget.peer.name} didn’t answer in time.');
@@ -261,16 +276,15 @@ class _RemoteScreenState extends State<RemoteScreen>
     _jpeg = null;
   }
 
-  /// [phone]: it's this phone's decoder that failed, so it stays in compatibility
-  /// mode from now on (instead of failing the same way at every connection).
+  /// For this session only: the next one tries H.264 again. (A choice saved from one bad
+  /// moment - once, a link too slow to bring a frame in seconds - kept every later
+  /// session, Local ones too, on JPEG: blurrier and far fewer frames per second.)
   Future<void> _fallbackToJpeg(String why, {bool phone = false}) async {
     await _stopVideo();
     if (!mounted) return;
-    if (phone && s.codec != 'jpeg') {
-      s.codec = 'jpeg';
-      unawaited(app.saveUi());
-    }
-    _snack(phone ? '$why – switched to compatibility mode (More → Picture)' : '$why – using compatibility (JPEG) mode');
+    _snack(phone
+        ? '$why – using compatibility mode for now (More → Picture to keep it)'
+        : '$why – using compatibility (JPEG) mode');
     try {
       await _startVideo('jpeg');
     } catch (e) {
@@ -308,6 +322,7 @@ class _RemoteScreenState extends State<RemoteScreen>
   /// Anything but a pointer move: the pending move goes first, so clicks land where the pointer is.
   void _send(String cmd) {
     _flushPointer();
+    _flushTouches();
     _ctl?.send(cmd);
   }
 
@@ -330,20 +345,66 @@ class _RemoteScreenState extends State<RemoteScreen>
         final j = jsonDecode(line.substring(5)) as Map<String, dynamic>;
         _screenW = (j['screen_w'] as num?)?.toInt() ?? _screenW;
         _screenH = (j['screen_h'] as num?)?.toInt() ?? _screenH;
-        _noteInput(j['input']);
+        _noteAbout(j);
       } catch (_) {}
     }
   }
 
-  /// Says why touches won't reach the other phone (control off / no input permission).
-  void _noteInput(Object? mode) {
-    final name = widget.peer.name;
-    final msg = switch (mode) {
-      'off' => 'Control is turned off on $name',
-      'none' => 'Touches can’t reach $name: turn on Accessibility → Ecosystem there, or plug it into your PC once',
-      _ => null,
-    };
-    if (msg != null && mounted) _snack(msg);
+  /// Takes in what the device says about itself; says why touches won't reach it, when they don't.
+  void _noteAbout(Map<String, dynamic> j) {
+    _about = _about.merge(j);
+    final hint = pcHost ? null : inputHint(_about, widget.peer.name, viewerIsPc: false);
+    if (hint == _inputHint) return;
+    _inputHint = hint;
+    if (hint != null && mounted) _snack(hint, long: true);
+  }
+
+  // --------------------------------------------------------------- sound --
+
+  void _startSound() {
+    if (s.sound && !_closing && !_sound.playing) {
+      _claimSound(true);
+      unawaited(_sound.start());
+    }
+  }
+
+  // while this screen plays the device's sound, a "Listen" of it (its card) waits
+  bool _soundClaimed = false;
+  void _claimSound(bool on) {
+    if (_soundClaimed == on) return;
+    _soundClaimed = on;
+    if (on) {
+      Listening.instance.claim(widget.peer.id);
+    } else {
+      Listening.instance.release(widget.peer.id);
+    }
+  }
+
+  Future<void> _toggleSound() async {
+    s.sound = !s.sound;
+    if (s.sound) {
+      _soundNote = null;
+      _claimSound(true);
+      unawaited(_sound.start());
+    } else {
+      unawaited(_sound.stop());
+      _claimSound(false);
+    }
+    _snack(s.sound ? 'Playing ${widget.peer.name}’s sound' : 'Sound off');
+    setState(() {});
+    await app.saveUi();
+  }
+
+  void _soundChanged() {
+    if (!mounted) return;
+    // each problem is said once (not at every retry), and again once the sound worked in between
+    final note = _sound.wanted ? _sound.problem : null;
+    if (_sound.playing) _soundNote = null;
+    if (note != null && note != _soundNote) {
+      _soundNote = note;
+      _snack(note, long: true);
+    }
+    setState(() {});
   }
 
   /// Phone clipboard -> device (so Ctrl+V there pastes what you copied here).
@@ -361,6 +422,7 @@ class _RemoteScreenState extends State<RemoteScreen>
   // --------------------------------------------------------------- video --
 
   void _applyVideoInfo(Map<String, dynamic> info) {
+    if (!pcHost && info.containsKey('direct_state')) _about = _about.merge(info);
     final w = (info['width'] as num?)?.toDouble();
     final h = (info['height'] as num?)?.toDouble();
     if (w != null && h != null && w > 0 && h > 0 && mounted) setState(() => _videoSize = Size(w, h));
@@ -380,7 +442,7 @@ class _RemoteScreenState extends State<RemoteScreen>
     final st = info['status'];
     if (st is String && !_gotVideo) {
       setState(() => _videoNote = switch (st) {
-            'waiting_consent' => 'Tap “Start now” on ${widget.peer.name} to share its screen',
+            'waiting_consent' || 'waiting_tap' => consentHint(st, _about, widget.peer.name, viewerIsPc: false),
             'starting' => 'Starting ${widget.peer.name}’s screen…',
             'denied' => 'Screen sharing was declined on ${widget.peer.name}',
             'no_projection' => 'Screen sharing isn’t available on ${widget.peer.name}',
@@ -403,8 +465,12 @@ class _RemoteScreenState extends State<RemoteScreen>
       case 'stats':
         _fps = (e['fps'] as num).toDouble();
         _kbps = (e['kbps'] as num).toDouble();
-        // Frames arrive but none is shown: this phone's decoder can't do it.
-        if (!_gotVideo && _fps <= 0 && ((e['rx_fps'] as num?) ?? 0) > 0 && ++_blankSeconds >= 6) {
+        // Frames keep arriving but none is shown: this phone's decoder can't do it. A
+        // trickle isn't that - a decoder may hold its first few frames, and on a link
+        // that brings one every few seconds that alone takes longer than this wait.
+        final rx = ((e['rx_fps'] as num?) ?? 0).toDouble();
+        if (_gotVideo || _fps > 0 || rx < 5) _blankSeconds = 0;
+        if (!_gotVideo && _fps <= 0 && rx >= 5 && ++_blankSeconds >= 6) {
           _fallbackToJpeg('This phone couldn’t show the H.264 picture', phone: true);
           return;
         }
@@ -413,11 +479,12 @@ class _RemoteScreenState extends State<RemoteScreen>
           _gotVideo = true;
           _videoNote = null;
         }
+        if (first) _startSound();
         if ((first || s.showStats) && mounted) setState(() {});
       case 'error':
         final msg = e['message']?.toString() ?? 'error';
         if (msg.startsWith('ERR')) {
-          _lost(ChannelError(msg).friendly, retry: !msg.contains('unpaired'));
+          _lost(ChannelError(msg).friendly, retry: !ChannelError(msg).permanent);
         } else if (!_gotVideo && msg.startsWith('decoder')) {
           _fallbackToJpeg('Hardware decoding failed', phone: true);
         } else {
@@ -456,7 +523,10 @@ class _RemoteScreenState extends State<RemoteScreen>
       }
       final old = _jpegImage.value;
       _jpegImage.value = frame.image;
-      if (!_gotVideo) setState(() => _gotVideo = true);
+      if (!_gotVideo) {
+        setState(() => _gotVideo = true);
+        _startSound();
+      }
       if (old != null) SchedulerBinding.instance.addPostFrameCallback((_) => old.dispose());
     } catch (_) {
     } finally {
@@ -682,9 +752,37 @@ class _RemoteScreenState extends State<RemoteScreen>
   }
 
   @override
-  void touch(String action, Offset local) {
+  void touch(String action, Offset local, [int finger = 0]) {
     final n = _localToNorm(local);
-    _send('TOUCH:$action,0,${n.dx.toStringAsFixed(5)},${n.dy.toStringAsFixed(5)}');
+    final line = 'TOUCH:$action,$finger,${n.dx.toStringAsFixed(5)},${n.dy.toStringAsFixed(5)}';
+    if (action != 'move') {
+      _send(line); // after the moves still waiting, so the phone sees them in order
+      return;
+    }
+    // Moves are paced like the pointer: per finger, only the newest position matters.
+    _pendingTouch[finger] = line;
+    final interval = _route == 'remote' ? 16000 : 4000; // µs
+    final wait = _touchSentUs + interval - _clock.elapsedMicroseconds;
+    if (wait <= 0) {
+      _flushTouches();
+    } else {
+      _touchTimer ??= Timer(Duration(microseconds: wait), _flushTouches);
+    }
+  }
+
+  final Map<int, String> _pendingTouch = {}; // finger -> newest move not sent yet
+  Timer? _touchTimer;
+  int _touchSentUs = -1 << 40;
+
+  void _flushTouches() {
+    _touchTimer?.cancel();
+    _touchTimer = null;
+    if (_pendingTouch.isEmpty) return;
+    _touchSentUs = _clock.elapsedMicroseconds;
+    for (final line in _pendingTouch.values) {
+      _ctl?.send(line);
+    }
+    _pendingTouch.clear();
   }
 
   // ------------------------------------------------------------ keyboard --
@@ -741,11 +839,11 @@ class _RemoteScreenState extends State<RemoteScreen>
     }
   }
 
-  void _snack(String msg) {
+  void _snack(String msg, {bool long = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 2)));
+      ..showSnackBar(SnackBar(content: Text(msg), duration: Duration(seconds: long ? 6 : 2)));
   }
 
   // ---------------------------------------------------------------- build --
@@ -933,7 +1031,7 @@ class _RemoteScreenState extends State<RemoteScreen>
               s.touchMode = _touch.mode == TouchMode.trackpad ? 'trackpad' : 'direct';
               app.saveUi();
               _snack(_touch.mode == TouchMode.trackpad
-                  ? 'Trackpad: drag = move · tap = click · 2 fingers = right click / scroll · long-press = drag'
+                  ? 'Trackpad: slide = move · tap = click · tap, then slide = drag · 2 fingers = right click / scroll'
                   : 'Touch: tap where you want to click · drag = drag · long-press = right click');
             },
           ),
@@ -951,6 +1049,14 @@ class _RemoteScreenState extends State<RemoteScreen>
           tooltip: 'Type text (phone keyboard)',
           active: _kbFocus.hasFocus,
           onPressed: _toggleTextKeyboard,
+        ),
+        ToolbarButton(
+          icon: !s.sound
+              ? Icons.volume_off_outlined
+              : (_sound.problem != null ? Icons.volume_mute_outlined : Icons.volume_up_outlined),
+          tooltip: s.sound ? (_sound.problem ?? 'Sound on (tap to mute)') : 'Play ${widget.peer.name}’s sound here',
+          active: s.sound && _sound.playing,
+          onPressed: _toggleSound,
         ),
         ToolbarButton(icon: Icons.tune, tooltip: 'More', onPressed: _openMenu),
         const ToolbarDivider(),
