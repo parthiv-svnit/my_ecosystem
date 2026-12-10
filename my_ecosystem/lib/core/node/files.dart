@@ -599,56 +599,7 @@ class FileService {
     return {'ok': false, 'error': 'bad_op'};
   }
 
-  Future<List<Map<String, dynamic>>> _roots() async {
-    final roots = <Map<String, dynamic>>[];
-    Future<void> add(String name, String path, String kind) async {
-      if (await Directory(path).exists()) roots.add({'name': name, 'path': path, 'kind': kind});
-    }
-
-    await Directory(inbox()).create(recursive: true).catchError((_) => Directory(inbox()));
-    await add('Received files', inbox(), 'inbox');
-    if (Platform.isWindows) {
-      final home = Platform.environment['USERPROFILE'] ?? '';
-      for (final (n, d) in [
-        ('Desktop', 'Desktop'),
-        ('Downloads', 'Downloads'),
-        ('Documents', 'Documents'),
-        ('Pictures', 'Pictures'),
-        ('Videos', 'Videos'),
-        ('Music', 'Music'),
-      ]) {
-        await add(n, '$home\\$d', 'folder');
-      }
-      for (var c = 'A'.codeUnitAt(0); c <= 'Z'.codeUnitAt(0); c++) {
-        final drive = '${String.fromCharCode(c)}:\\';
-        if (await Directory(drive).exists()) roots.add({'name': 'Drive ${String.fromCharCode(c)}:', 'path': drive, 'kind': 'drive'});
-      }
-    } else if (Platform.isAndroid) {
-      const base = '/storage/emulated/0';
-      await add('Internal storage', base, 'drive');
-      for (final (n, d) in [
-        ('Download', 'Download'),
-        ('Camera', 'DCIM/Camera'),
-        ('Pictures', 'Pictures'),
-        ('Documents', 'Documents'),
-        ('Movies', 'Movies'),
-        ('Music', 'Music'),
-      ]) {
-        await add(n, '$base/$d', 'folder');
-      }
-      try {
-        await for (final e in Directory('/storage').list()) {
-          final n = baseName(e.path);
-          if (n != 'emulated' && n != 'self' && RegExp(r'^[0-9A-F]{4}-[0-9A-F]{4}$').hasMatch(n)) {
-            roots.add({'name': 'SD card ($n)', 'path': e.path, 'kind': 'drive'});
-          }
-        }
-      } catch (_) {}
-    } else {
-      await add('Home', Platform.environment['HOME'] ?? '/', 'drive');
-    }
-    return roots;
-  }
+  Future<List<Map<String, dynamic>>> _roots() => storageRoots(inbox());
 
   /// The `xfer` channel: bulk data (put = they send to us, get = we send to them).
   Future<void> serveXfer(Conn c, Map<String, dynamic> hello, Peer peer) async {
@@ -1105,4 +1056,56 @@ class FileService {
     if (s.contains('unreachable') || e is SocketException) return 'Connection lost';
     return s.replaceFirst('Exception: ', '');
   }
+}
+
+/// This device's places worth browsing: received files, the usual folders, drives / SD cards.
+Future<List<Map<String, dynamic>>> storageRoots(String inbox) async {
+  final roots = <Map<String, dynamic>>[];
+  Future<void> add(String name, String path, String kind) async {
+    if (await Directory(path).exists()) roots.add({'name': name, 'path': path, 'kind': kind});
+  }
+
+  await Directory(inbox).create(recursive: true).catchError((_) => Directory(inbox));
+  await add('Received files', inbox, 'inbox');
+  if (Platform.isWindows) {
+    final home = Platform.environment['USERPROFILE'] ?? '';
+    for (final (n, d) in [
+      ('Desktop', 'Desktop'),
+      ('Downloads', 'Downloads'),
+      ('Documents', 'Documents'),
+      ('Pictures', 'Pictures'),
+      ('Videos', 'Videos'),
+      ('Music', 'Music'),
+    ]) {
+      await add(n, '$home\\$d', 'folder');
+    }
+    for (var c = 'A'.codeUnitAt(0); c <= 'Z'.codeUnitAt(0); c++) {
+      final drive = '${String.fromCharCode(c)}:\\';
+      if (await Directory(drive).exists()) roots.add({'name': 'Drive ${String.fromCharCode(c)}:', 'path': drive, 'kind': 'drive'});
+    }
+  } else if (Platform.isAndroid) {
+    const base = '/storage/emulated/0';
+    await add('Internal storage', base, 'drive');
+    for (final (n, d) in [
+      ('Download', 'Download'),
+      ('Camera', 'DCIM/Camera'),
+      ('Pictures', 'Pictures'),
+      ('Documents', 'Documents'),
+      ('Movies', 'Movies'),
+      ('Music', 'Music'),
+    ]) {
+      await add(n, '$base/$d', 'folder');
+    }
+    try {
+      await for (final e in Directory('/storage').list()) {
+        final n = baseName(e.path);
+        if (n != 'emulated' && n != 'self' && RegExp(r'^[0-9A-F]{4}-[0-9A-F]{4}$').hasMatch(n)) {
+          roots.add({'name': 'SD card ($n)', 'path': e.path, 'kind': 'drive'});
+        }
+      }
+    } catch (_) {}
+  } else {
+    await add('Home', Platform.environment['HOME'] ?? '/', 'drive');
+  }
+  return roots;
 }

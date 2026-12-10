@@ -61,7 +61,7 @@ class Discovery {
   RawDatagramSocket? _scanner;
   Timer? _timer;
 
-  Future<void> start({Duration scanEvery = const Duration(seconds: 6)}) async {
+  Future<void> start() async {
     try {
       _responder = await RawDatagramSocket.bind(InternetAddress.anyIPv4, Eco.discoveryPort, reuseAddress: true);
       _responder!.broadcastEnabled = true;
@@ -87,11 +87,25 @@ class Discovery {
     try {
       await announce();
     } catch (_) {}
-    _timer = Timer.periodic(scanEvery, (_) async {
+    _running = true;
+    scanEvery = _every; // starts the timer (at what may have been asked meanwhile)
+    scan().catchError((_) {});
+  }
+
+  bool _running = false;
+  Duration _every = const Duration(seconds: 6);
+  Duration get scanEvery => _every;
+
+  /// How often to ask the LAN (slower while nobody looks at the device list: every scan
+  /// wakes the radio of every device on the network). Answering stays immediate.
+  set scanEvery(Duration every) {
+    _every = every;
+    if (!_running) return; // start() uses it
+    _timer?.cancel();
+    _timer = Timer.periodic(every, (_) async {
       if (_responder == null || _scanner == null) await _rebind(); // e.g. started before any network
       await scan().catchError((_) {});
     });
-    scan().catchError((_) {});
   }
 
   Future<void> _rebind() async {
@@ -191,22 +205,44 @@ class Discovery {
   }
 
   void stop() {
+    _running = false;
     _timer?.cancel();
     _responder?.close();
     _scanner?.close();
   }
 }
 
-/// IPv4 addresses of this device on its LANs (for display).
-Future<List<String>> lanAddresses() async {
+/// IPv4 addresses of this device on its LANs (for display). [noCellular] leaves out a
+/// phone's mobile-data ones, which nothing on its Wi-Fi can reach.
+Future<List<String>> lanAddresses({bool noCellular = false}) async {
   try {
     final ifs = await NetworkInterface.list(type: InternetAddressType.IPv4);
+    ifs.sort((a, b) => _interfaceRank(a.name) - _interfaceRank(b.name));
+    final cellular = RegExp(r'^(rmnet|ccmni|pdp|wwan|v4-rmnet|clat|usb_rmnet)', caseSensitive: false);
     return [
       for (final i in ifs)
-        for (final a in i.addresses)
-          if (!a.isLoopback && !a.address.startsWith('169.254.')) a.address
+        if (!noCellular || !cellular.hasMatch(i.name))
+          for (final a in i.addresses)
+            if (!a.isLoopback && !a.address.startsWith('169.254.')) a.address
     ];
   } catch (_) {
     return [];
   }
+}
+
+/// The address other devices on the same network most likely reach this one at.
+Future<String?> preferredLanAddress() async => (await lanAddresses()).firstOrNull;
+
+/// Real network adapters first; virtual ones (Hyper-V / WSL, VirtualBox, VMware,
+/// VPNs, Bluetooth) last: their addresses aren't on the network the phone is on.
+int _interfaceRank(String name) {
+  final n = name.toLowerCase();
+  const virtual = ['vethernet', 'virtualbox', 'vmware', 'hyper-v', 'wsl', 'docker', 'vpn', 'tap', 'tun', 'bluetooth',
+      'zerotier', 'tailscale', 'hamachi', 'loopback'];
+  if (virtual.any(n.contains)) return 2;
+  if (n.contains('wi-fi') || n.contains('wlan') || n.contains('wireless') || n.contains('ethernet') ||
+      n.startsWith('eth') || n.startsWith('en')) {
+    return 0;
+  }
+  return 1;
 }
