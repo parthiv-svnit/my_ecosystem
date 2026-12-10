@@ -28,27 +28,100 @@ import android.view.Surface
 class NodeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
-    // Keeps Wi-Fi awake while the screen is off, so paired devices can still
-    // reach this phone (many phones otherwise drop off the network when idle).
+    // Nothing here keeps the phone awake by itself: with the screen off it sleeps, and a
+    // device connecting over the network wakes it (Wi-Fi hands the phone each packet meant
+    // for it). Sessions and transfers hold their own locks while they run.
+    //
+    // "Stay reachable with the screen off" (and always while charging, where it costs no
+    // battery) also keeps the processor and Wi-Fi awake: connections answer at once and
+    // Remote keeps its line to the relay (it needs the processor to say it's still there).
+    // Let go of below 10% unless charging.
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
+    private var cpuLock: android.os.PowerManager.WakeLock? = null
+    private var batteryLow = false
+    private var plugged = false
+    private val battery = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            val level = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+            val scale = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
+            val on = i.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0
+            val low = level >= 0 && level * 100 / scale <= LOW_BATTERY && !on
+            if (low != batteryLow || on != plugged) {
+                batteryLow = low
+                plugged = on
+                applyCpuLock()
+            }
+        }
+    }
+
+    // A transfer under way keeps the processor running, so it doesn't crawl with the screen off.
+    private var transferLock: android.os.PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         instance = this
         Shared.channels(this)
         try {
-            val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
-            @Suppress("DEPRECATION")
-            wifiLock = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ecosystem:reachable")
-                .apply { setReferenceCounted(false); acquire() }
+            registerReceiver(battery, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         } catch (_: Exception) {
         }
+        applyCpuLock()
+    }
+
+    /** Whether the phone is kept awake for its devices right now (the setting, or charging). */
+    val reachable get() = cpuLock != null
+
+    fun applyCpuLock() {
+        val want = (stayAwake(this) && !batteryLow) || plugged
+        try {
+            if (want && cpuLock == null) {
+                cpuLock = getSystemService(android.os.PowerManager::class.java)
+                    .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "ecosystem:reachable")
+                    .apply { setReferenceCounted(false); acquire() }
+                val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                @Suppress("DEPRECATION")
+                wifiLock = wm.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ecosystem:reachable")
+                    .apply { setReferenceCounted(false); acquire() }
+            } else if (!want && cpuLock != null) {
+                try { cpuLock?.release() } catch (_: Exception) {}
+                try { wifiLock?.release() } catch (_: Exception) {}
+                cpuLock = null
+                wifiLock = null
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun transferring(on: Boolean) {
+        try {
+            if (on) {
+                // refreshed by every report while transfers run; the timeout covers a lost "done"
+                val l = transferLock ?: getSystemService(android.os.PowerManager::class.java)
+                    .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "ecosystem:transfer")
+                    .apply { setReferenceCounted(false) }
+                l.acquire(10 * 60 * 1000L)
+                transferLock = l
+            } else {
+                transferLock?.release()
+                transferLock = null
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Re-applies the service's types: called while the app is in front, when Android lets it add camera / microphone / location. */
+    fun refreshTypes() {
+        promote(Projection.active)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Restarted by Android after the process was killed: bring the engine back.
         EngineHolder.ensure(this)
         when (intent?.action) {
+            FindHost.ACTION_STOP -> {
+                FindHost.stopAll()
+                promote(projection = Projection.active)
+            }
             ACTION_PROJECTION -> {
                 val code = intent.getIntExtra("code", 0)
                 @Suppress("DEPRECATION")
@@ -68,20 +141,52 @@ class NodeService : Service() {
         return START_STICKY
     }
 
+    private fun granted(p: String) = checkSelfPermission(p) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Runs as a foreground service. With "Find this phone" on, it also asks for
+     * the location / camera / microphone types its permissions allow: Android
+     * grants those only while the app is in front (or, for location, with "Allow
+     * all the time"), and keeps them for the service's life - that's what lets a
+     * paired device find the phone later while it is locked. When Android
+     * refuses a type now, the service runs without it.
+     */
     private fun promote(projection: Boolean) {
         val n = notification(if (projection) "Sharing this screen with your device" else "")
         if (Build.VERSION.SDK_INT >= 29) {
-            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            if (projection) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            try {
-                startForeground(NOTE_ID, n, type)
-            } catch (e: Exception) {
-                startForeground(NOTE_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            var base = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (projection) base = base or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            var find = 0
+            if (FindHost.enabled(this)) {
+                if (granted(android.Manifest.permission.ACCESS_FINE_LOCATION) ||
+                    granted(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                ) find = find or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                if (Build.VERSION.SDK_INT >= 30) {
+                    if (granted(android.Manifest.permission.CAMERA)) find = find or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    if (granted(android.Manifest.permission.RECORD_AUDIO)) find = find or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
             }
+            val tries = listOf(base or find, base or (find and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION), base,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE).distinct()
+            var error: Exception? = null
+            for (type in tries) {
+                try {
+                    startForeground(NOTE_ID, n, type)
+                    types = type
+                    return
+                } catch (e: Exception) {
+                    error = e
+                }
+            }
+            throw error!!
         } else {
             startForeground(NOTE_ID, n)
         }
     }
+
+    /** The foreground-service types Android accepted last. */
+    @Volatile var types = 0
+        private set
 
     private fun notification(text: String): Notification {
         // Tapping the "running" notification opens its channel settings so it can be
@@ -123,6 +228,11 @@ class NodeService : Service() {
     override fun onDestroy() {
         try { wifiLock?.release() } catch (_: Exception) {}
         wifiLock = null
+        try { cpuLock?.release() } catch (_: Exception) {}
+        cpuLock = null
+        try { transferLock?.release() } catch (_: Exception) {}
+        transferLock = null
+        try { unregisterReceiver(battery) } catch (_: Exception) {}
         instance = null
         super.onDestroy()
     }
@@ -131,16 +241,33 @@ class NodeService : Service() {
         const val NOTE_ID = 4780
         const val ACTION_PROJECTION = "eco.PROJECTION"
         const val ACTION_STOP_CAPTURE = "eco.STOP_CAPTURE"
+        private const val PREFS = "ecosystem_service"
+        private const val LOW_BATTERY = 10 // percent: below it, not charging, the phone may sleep again
 
         @Volatile
         var instance: NodeService? = null
 
+        private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+        /** The user wants Ecosystem running in the background (so it comes back after a restart or update). */
+        fun wanted(context: Context) = prefs(context).getBoolean("wanted", false)
+
+        // Off unless chosen: on battery, the phone sleeps between connections (see above).
+        fun stayAwake(context: Context) = prefs(context).getBoolean("stay_awake", false)
+
+        fun setStayAwake(context: Context, on: Boolean) {
+            prefs(context).edit().putBoolean("stay_awake", on).apply()
+            instance?.applyCpuLock()
+        }
+
         fun start(context: Context) {
+            prefs(context).edit().putBoolean("wanted", true).apply()
             val i = Intent(context, NodeService::class.java)
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(i) else context.startService(i)
         }
 
         fun stop(context: Context) {
+            prefs(context).edit().putBoolean("wanted", false).apply()
             context.stopService(Intent(context, NodeService::class.java))
         }
     }
@@ -302,7 +429,10 @@ object Projection {
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, Shared.CH_ALERTS) else
             @Suppress("DEPRECATION") Notification.Builder(context)
         val n = b.setContentTitle("$from wants to see this screen")
-            .setContentText("Tap to allow. Tip: plug this phone into your PC once to skip this from now on.")
+            .setContentText(
+                if (autoConsent(context)) "Tap to start sharing (Android needs a tap this time)."
+                else "Tap to allow. Plugged into a paired PC once, this phone won’t ask again.",
+            )
             .setSmallIcon(R.drawable.ic_stat_ecosystem)
             .setContentIntent(pi)
             .setAutoCancel(true)

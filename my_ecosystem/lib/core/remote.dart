@@ -106,7 +106,37 @@ class RemoteService {
 
   bool isOnline(String peerId) {
     final t = online[peerId];
-    return t != null && DateTime.now().difference(t) < const Duration(seconds: 25);
+    return t != null && DateTime.now().difference(t) < (_ttl[peerId] ?? const Duration(seconds: 25));
+  }
+
+  // Presence: every device says "I'm here" to its pairs, and how long that holds (`ttl`).
+  // On screen it says so every 10 s; out of sight once a minute (each message wakes the
+  // radio of both devices, which on mobile data stays powered for seconds after).
+  final Map<String, Duration> _ttl = {};
+  final Map<String, DateTime> _toldAt = {};
+  DateTime _pingedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _background = false;
+  int _ticks = 0;
+
+  /// The app is out of sight: presence and broker checks slow down (sessions don't).
+  set background(bool on) {
+    if (on == _background) return;
+    _background = on;
+    pingAll(); // with the new ttl, so pairs don't think it left in between
+  }
+
+  Duration get _presenceEvery => Duration(seconds: _background ? 60 : 10);
+  int get _ttlSeconds => _background ? 150 : 25;
+
+  void _heard(String peerId, Map<String, dynamic> m) {
+    online[peerId] = DateTime.now();
+    final ttl = (m['ttl'] as num?)?.toInt();
+    _ttl[peerId] = Duration(seconds: ttl == null ? 25 : ttl.clamp(10, 600));
+  }
+
+  void _tell(_PairKeys p, String t) {
+    _toldAt[p.peerId] = DateTime.now();
+    _publish(p, {'t': t, 'ttl': _ttlSeconds});
   }
 
   bool isConnected(String peerId) => _tunnels[peerId]?.ready == true;
@@ -123,7 +153,9 @@ class RemoteService {
     status = 'connecting';
     onChange();
     await Future.wait(settings.brokers.map(_connectBroker));
-    _pingTimer = Timer.periodic(const Duration(seconds: 10), (_) => _health());
+    _pingTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (!_background || ++_ticks % 3 == 0) _health(); // out of sight: every 30 s
+    });
     pingAll();
   }
 
@@ -144,6 +176,8 @@ class RemoteService {
     brokersUp = 0;
     status = 'off';
     online.clear();
+    _ttl.clear();
+    _toldAt.clear();
     onChange();
   }
 
@@ -240,11 +274,15 @@ class RemoteService {
     if ((DateTime.now().millisecondsSinceEpoch - ts).abs() > const Duration(minutes: 10).inMilliseconds) return;
     switch (m['t']) {
       case 'ping':
-        online[p.peerId] = DateTime.now();
-        _publish(p, {'t': 'pong'});
+        _heard(p.peerId, m);
+        // Out of sight, answered at most about once a minute: what was said last still holds.
+        final told = _toldAt[p.peerId];
+        if (!_background || told == null || DateTime.now().difference(told) > const Duration(seconds: 50)) {
+          _tell(p, 'pong');
+        }
         onChange();
       case 'pong':
-        online[p.peerId] = DateTime.now();
+        _heard(p.peerId, m);
         onChange();
       case 'offer':
         online[p.peerId] = DateTime.now();
@@ -258,9 +296,9 @@ class RemoteService {
     }
   }
 
-  /// Every 10 s: keep presence fresh, and rebuild broker connections that died
-  /// (network switched, PC slept, phone changed from Wi-Fi to mobile data...).
-  Future<void> _health() async {
+  /// Every 10 s (30 s out of sight): keep presence fresh, and rebuild broker connections
+  /// that died (network switched, PC slept, phone changed from Wi-Fi to mobile data...).
+  Future<void> _health({bool ping = false}) async {
     if (!_started) return;
     // Rebuild every broker connection that died (network switched, PC slept,
     // phone moved from Wi-Fi to mobile data...). We reconnect ourselves:
@@ -283,20 +321,24 @@ class RemoteService {
     if (urls.isNotEmpty) await Future.wait(urls.map(_connectBroker));
     brokersUp = _clients.where((c) => c.connectionStatus?.state == MqttConnectionState.connected).length;
     status = brokersUp > 0 ? 'online' : 'connecting';
-    pingAll();
+    // a broker that just came back hasn't heard us yet
+    if (ping || urls.isNotEmpty || DateTime.now().difference(_pingedAt) >= _presenceEvery - const Duration(seconds: 2)) {
+      pingAll();
+    }
     onChange();
   }
 
   /// Forces an immediate presence refresh (pull-to-refresh).
   Future<void> refresh() async {
-    await _health();
+    await _health(ping: true);
     await Future<void>.delayed(const Duration(seconds: 2));
     onChange();
   }
 
   void pingAll() {
+    _pingedAt = DateTime.now();
     for (final p in _pairs.values) {
-      _publish(p, {'t': 'ping'});
+      _tell(p, 'ping');
     }
   }
 
