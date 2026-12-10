@@ -19,21 +19,31 @@ class NodeSettings {
     required this.receiveDir,
     this.allowControl = true,
     this.allowBrowse = true,
+    this.allowFind = false,
     this.lanes = 4,
   });
 
   String receiveDir;
   bool allowControl;
   bool allowBrowse;
+
+  /// Paired devices may find this phone: its location, camera and microphone (off until turned on).
+  bool allowFind;
   int lanes;
 
-  Map<String, dynamic> toJson() =>
-      {'receiveDir': receiveDir, 'allowControl': allowControl, 'allowBrowse': allowBrowse, 'lanes': lanes};
+  Map<String, dynamic> toJson() => {
+        'receiveDir': receiveDir,
+        'allowControl': allowControl,
+        'allowBrowse': allowBrowse,
+        'allowFind': allowFind,
+        'lanes': lanes,
+      };
 
   void apply(Map<String, dynamic> j) {
     if (j['receiveDir'] is String && (j['receiveDir'] as String).isNotEmpty) receiveDir = j['receiveDir'] as String;
     if (j['allowControl'] is bool) allowControl = j['allowControl'] as bool;
     if (j['allowBrowse'] is bool) allowBrowse = j['allowBrowse'] as bool;
+    if (j['allowFind'] is bool) allowFind = j['allowFind'] as bool;
     if (j['lanes'] is num) lanes = (j['lanes'] as num).toInt().clamp(1, 8);
   }
 }
@@ -55,6 +65,8 @@ class NodeConfig {
     this.adbPath,
     this.usbProbe = false,
     this.discovery = true,
+    this.appBuild = 0,
+    this.apkDir,
   });
 
   final String dataDir;
@@ -66,6 +78,12 @@ class NodeConfig {
   final bool usbProbe;
   final bool discovery;
 
+  /// This app's build number (the phones' app is compared with it), 0 = unknown.
+  final int appBuild;
+
+  /// Where the phone app's APKs are (next to this PC app, as the build makes them), if anywhere.
+  final String? apkDir;
+
   Map<String, dynamic> toJson() => {
         'dataDir': dataDir,
         'platform': platform,
@@ -75,6 +93,8 @@ class NodeConfig {
         'adbPath': adbPath,
         'usbProbe': usbProbe,
         'discovery': discovery,
+        'appBuild': appBuild,
+        'apkDir': apkDir,
       };
 
   factory NodeConfig.fromJson(Map<String, dynamic> j) => NodeConfig(
@@ -86,6 +106,8 @@ class NodeConfig {
         adbPath: j['adbPath'] as String?,
         usbProbe: j['usbProbe'] as bool? ?? false,
         discovery: j['discovery'] as bool? ?? true,
+        appBuild: (j['appBuild'] as num?)?.toInt() ?? 0,
+        apkDir: j['apkDir'] as String?,
       );
 }
 
@@ -127,6 +149,10 @@ class Node {
   /// How long a device counts as "on this network" after we last heard from it
   /// (scans run every 6 s; phones on Wi-Fi power save miss some).
   static const nearbyTtl = Duration(seconds: 45);
+
+  /// The app is out of sight (see the `background` request).
+  bool _away = false;
+  Duration get _nearbyTtl => _away ? const Duration(seconds: 150) : nearbyTtl;
   final Map<String, int> tunnels = {}; // peerId -> local tunnel port (remote route)
   /// Route chosen by the user (Local wired / Local wireless / Remote). Channels
   /// only use that route, so Local and Remote really are separate.
@@ -134,6 +160,29 @@ class Node {
   final Map<String, _PendingPair> _pairRequests = {};
   Conn? _outgoingPair;
   final Map<String, Map<String, dynamic>> sessions = {}; // active screen sessions on this device
+  final Map<String, List<Conn>> _sessionConns = {}; // ... and their connections, to end them
+  final Map<String, DateTime> _endedUntil = {}; // peers whose sessions were just ended here
+
+  /// Ends what other devices see, hear and control here now (not finding this phone,
+  /// nor a desktop made for them), leaving every setting - direct access too - as it is.
+  /// Their viewers would connect again by themselves: for a few seconds they're told
+  /// it was stopped here instead, and stop trying; connecting again later works.
+  int endScreenSessions() {
+    var n = 0;
+    final until = DateTime.now().add(const Duration(seconds: 15));
+    for (final e in sessions.entries.toList()) {
+      final s = e.value;
+      if (_finding(s) || s['display'] == 'dex') continue;
+      _endedUntil[s['peer'] as String] = until;
+      for (final c in _sessionConns[e.key] ?? const <Conn>[]) {
+        c.destroy();
+      }
+      n++;
+    }
+    return n;
+  }
+
+  static bool _finding(Map<String, dynamic> s) => s['ch'] == Ch.find || s['source'] == 'camera' || s['source'] == 'mic';
 
   /// What paired devices may know about this one (a phone's battery), from the UI.
   Map<String, dynamic> deviceStatus = {};
@@ -191,6 +240,8 @@ class Node {
     if (cfg.adbPath != null) {
       adb = AdbManager(
         adbPath: cfg.adbPath!,
+        appBuild: cfg.appBuild,
+        apkDir: cfg.apkDir,
         onChange: _stateChanged,
         isPaired: (info) {
           final p = store[info.id];
@@ -208,7 +259,7 @@ class Node {
       // expire devices that stopped answering
       final now = DateTime.now();
       final before = nearby.length;
-      nearby.removeWhere((_, n) => now.difference(n.seen) > nearbyTtl);
+      nearby.removeWhere((_, n) => now.difference(n.seen) > _nearbyTtl);
       if (nearby.length != before) _stateChanged();
     });
     _stateChanged();
@@ -329,7 +380,7 @@ class Node {
       'peers': [for (final p in store.peers.values) p.toPublicJson()],
       'wireless': {
         for (final n in nearby.values)
-          if (store[n.id] != null && now.difference(n.seen) < nearbyTtl) n.id: n.address
+          if (store[n.id] != null && now.difference(n.seen) < _nearbyTtl) n.id: n.address
       },
       'wired': wired.toList(),
       'nearby': [
@@ -343,7 +394,10 @@ class Node {
       'adb': cfg.adbPath != null,
       'adbError': adb?.lastError ?? '',
       'usbSerials': {for (final e in (adb?.devices ?? <String, DeviceInfo>{}).entries) e.value.id: e.key},
+      'usbUnauthorized': adb?.unauthorized.length ?? 0,
       'direct': adb?.directIds.toList() ?? [],
+      'directProblem': adb?.directProblem ?? {},
+      'appOutdated': adb?.outdated ?? {},
       'addresses': [],
     };
   }
@@ -380,7 +434,7 @@ class Node {
       peer!.lastSeen = DateTime.now();
       _sawOnLan(peer, c.remoteAddress);
       switch (ch) {
-        case Ch.control || Ch.video || Ch.cursor:
+        case Ch.control || Ch.video || Ch.cursor || Ch.audio || Ch.find:
           return _serveScreen(c, hello, peer);
         case Ch.files:
           return files.serveFiles(c, hello, peer);
@@ -405,18 +459,28 @@ class Node {
     }
     // A one-off line from a device card (ring, clipboard): it gets no input, so it's no session to show.
     final quick = hello['ch'] == Ch.control && hello['quick'] == true;
+    final ended = _endedUntil[peer.id];
+    if (ended != null && !quick && !_finding(hello) && hello['display'] != 'dex') {
+      if (DateTime.now().isBefore(ended)) {
+        c.writeLine('ERR stopped_by_owner');
+        return c.close();
+      }
+      _endedUntil.remove(peer.id);
+    }
     Conn? up;
     try {
       final s = await Socket.connect(InternetAddress.loopbackIPv4, eng.port, timeout: const Duration(seconds: 3));
       tuneSocket(s);
       up = Conn(s);
       final opts = Map<String, dynamic>.of(hello)..removeWhere((k, _) => _authKeys.contains(k));
+      // What the device may do is decided here, after its own options: it can't grant itself anything.
       up.writeLine('HELLO ${jsonEncode({
             ...opts,
             'token': eng.token,
             'peer': peer.name,
             'peer_id': peer.id,
             'allow_input': settings.allowControl && !quick,
+            'allow_find': settings.allowFind,
           })}');
       final reply = await up.readLine(timeout: const Duration(seconds: 20));
       c.writeLine(reply);
@@ -431,10 +495,18 @@ class Node {
     }
     if (quick) return pipeBoth(c, up);
     final sid = randomHex(4);
-    sessions[sid] = {'peer': peer.id, 'peerName': peer.name, 'ch': hello['ch']};
+    sessions[sid] = {
+      'peer': peer.id,
+      'peerName': peer.name,
+      'ch': hello['ch'],
+      'source': hello['source'],
+      if (hello['display'] != null) 'display': hello['display'],
+    };
+    _sessionConns[sid] = [c, up];
     _stateChanged();
     await pipeBoth(c, up);
     sessions.remove(sid);
+    _sessionConns.remove(sid);
     _stateChanged();
   }
 
@@ -697,10 +769,22 @@ class Node {
     switch (method) {
       case 'state':
         return snapshot();
+      case 'installApp':
+        final a2 = adb;
+        if (a2 == null) return 'No adb on this PC';
+        return await a2.installApp(a['peer'] as String);
       case 'scan':
         await _discovery?.scan();
         await adb?.poll();
         await usb?.poll();
+        return null;
+      case 'background':
+        // The app is out of sight: ask the network once a minute instead of every 6 s (each
+        // ask wakes every device on it), and keep devices listed for longer in between.
+        // Answering others stays immediate.
+        _away = a['on'] == true;
+        _discovery?.scanEvery = Duration(seconds: _away ? 60 : 6);
+        if (!_away) await _discovery?.scan();
         return null;
       case 'pair':
         return pairWith(a['host'] as String, (a['port'] as num?)?.toInt() ?? Eco.tcpPort);
@@ -732,6 +816,8 @@ class Node {
         await saveSettings();
         _stateChanged();
         return settings.toJson();
+      case 'endScreenSessions':
+        return endScreenSessions();
       case 'engine':
         engine = a['port'] == null ? null : EngineEndpoint((a['port'] as num).toInt(), a['token'] as String);
         return null;
@@ -759,9 +845,14 @@ class Node {
             final up = await openChannel(p, Ch.files, {}, only: only).timeout(const Duration(seconds: 6));
             up.conn.destroy();
             out[p.id] = true;
-            // what it says about itself in its greeting (newer versions): its battery
+            // what it says about itself in its greeting (newer versions): its battery, direct access
             final info = up.info;
-            if (info['battery'] is num) status[p.id] = {'battery': info['battery'], 'charging': info['charging'] == true};
+            status[p.id] = {
+              if (info['battery'] is num) 'battery': info['battery'],
+              if (info['battery'] is num) 'charging': info['charging'] == true,
+              if (info['direct'] is String) 'direct': info['direct'],
+              if (info['find'] is bool) 'find': info['find'],
+            };
           } catch (_) {
             out[p.id] = false;
           }
@@ -771,6 +862,9 @@ class Node {
         deviceStatus = {
           if (a['battery'] is num && (a['battery'] as num) >= 0) 'battery': (a['battery'] as num).toInt(),
           if (a['charging'] is bool) 'charging': a['charging'],
+          // a phone's direct access (on / restarted / ...) and whether it may be found
+          if (a['direct'] is String) 'direct': a['direct'],
+          if (a['find'] is bool) 'find': a['find'],
         };
         return null;
       case 'probe':

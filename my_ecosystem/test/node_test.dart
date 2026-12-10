@@ -271,6 +271,43 @@ void main() {
     await engine.close();
   });
 
+  test('Stop ends what this device shares, keeps control allowed, and the viewer isn’t let straight back', () async {
+    final engine = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    engine.listen((s) async {
+      final c = Conn(s);
+      await c.readLine();
+      c.writeLine('OK {"ch":"control"}');
+      await for (final d in c.takeRest()) {
+        s.add(d);
+      }
+    });
+    await pc.node.handle('engine', {'port': engine.port, 'token': 'tok'});
+    Conn hello(Socket s) => Conn(s)
+      ..writeLine('HELLO ${jsonEncode({'token': phone.node.proxyToken, 'device': pc.node.me.id, 'ch': Ch.control})}');
+
+    final c = hello(await Socket.connect('127.0.0.1', phone.node.proxyPort));
+    expect(await c.readLine(timeout: const Duration(seconds: 5)), startsWith('OK'));
+    c.writeLine('PING:1');
+    expect(await c.readLine(timeout: const Duration(seconds: 5)), 'PING:1');
+    final mine = pc.node.sessions.values.where((s) => s['peer'] == phone.node.me.id);
+    expect(mine, isNotEmpty);
+    final allowed = pc.node.settings.allowControl;
+
+    expect(await pc.node.handle('endScreenSessions', {}), greaterThan(0));
+    for (var i = 0; i < 40 && mine.isNotEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    expect(mine, isEmpty, reason: 'its sessions ended');
+    expect(pc.node.settings.allowControl, allowed, reason: 'control (and direct access) stay as they were');
+
+    // the viewer's own retry is told it was stopped here, so it stops trying
+    final again = hello(await Socket.connect('127.0.0.1', phone.node.proxyPort));
+    expect(await again.readLine(timeout: const Duration(seconds: 5)), 'ERR stopped_by_owner');
+    again.destroy();
+    c.destroy();
+    await engine.close();
+  });
+
   test('a reachability check brings back what the device says about itself (battery)', () async {
     await phone.node.handle('deviceStatus', {'battery': 64, 'charging': true});
     final r = await pc.node.handle('probeAll', {'route': 'wireless'}) as Map;
