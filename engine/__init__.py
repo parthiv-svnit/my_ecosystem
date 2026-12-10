@@ -3,4 +3,4 @@
 Started by the Ecosystem Windows app (never by hand in normal use).
 """
 
-VERSION = "3.0.0"
+VERSION = "1.0.0"
