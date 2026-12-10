@@ -17,24 +17,30 @@ import '../files_screen.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import 'channels.dart';
+import 'phone_hints.dart';
+import 'sound.dart';
 
 /// Windows: other devices' screens inside the Ecosystem window - one or many
 /// at once (tabs or side by side). Video is decoded on the GPU by the app's
 /// runner straight into a texture; input goes over the control channel.
 class DesktopViewerScreen extends StatefulWidget {
-  const DesktopViewerScreen({super.key, required this.peers});
+  const DesktopViewerScreen({super.key, required this.peers, this.dex = false});
   final List<PeerView> peers;
 
-  /// Shows [p]'s screen: as a tab of the viewer that's open, or in a new one.
-  static void show(NavigatorState nav, PeerView p) {
+  /// The first one shows its phone's desktop (DeX) instead of its screen.
+  final bool dex;
+
+  /// Shows [p]'s screen, or with [dex] the desktop it makes for this PC (Samsung DeX;
+  /// Android's own desktop elsewhere): as a tab of the viewer that's open, or in a new one.
+  static void show(NavigatorState nav, PeerView p, {bool dex = false}) {
     final open = _DesktopViewerScreenState._current;
     if (open != null && open.mounted) {
       // bring the viewer back to the front (its Files page, say, may be over it)
       final route = ModalRoute.of(open.context);
       if (route != null && !route.isCurrent) nav.popUntil((r) => r == route);
-      open._add(p);
+      open._add(p, dex: dex);
     } else {
-      nav.push(MaterialPageRoute(builder: (_) => DesktopViewerScreen(peers: [p])));
+      nav.push(MaterialPageRoute(builder: (_) => DesktopViewerScreen(peers: [p], dex: dex)));
     }
   }
 
@@ -55,23 +61,43 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
     super.initState();
     _current = this;
     for (final p in widget.peers) {
-      _add(p);
+      _add(p, dex: widget.dex && p == widget.peers.first);
     }
     _grid = widget.peers.length > 1;
   }
 
-  void _add(PeerView p) {
-    final i = _sessions.indexWhere((s) => s.peer.id == p.id);
+  void _add(PeerView p, {bool dex = false}) {
+    final i = _sessions.indexWhere((s) => s.peer.id == p.id && s.dex == dex);
     if (i >= 0) {
-      setState(() => _active = i);
+      _select(i);
       return;
     }
-    final s = ScreenSession(p)..connect();
+    final s = ScreenSession(p, dex: dex)..connect();
     s.addListener(_changed);
     setState(() {
       _sessions.add(s);
       _active = _sessions.length - 1;
     });
+    _syncSound();
+  }
+
+  void _select(int i) {
+    setState(() => _active = i);
+    _syncSound();
+  }
+
+  /// Only the screen on show is heard (several at once would be a jumble).
+  void _syncSound() {
+    for (var i = 0; i < _sessions.length; i++) {
+      _sessions[i].setAudible(app.ui.sound && i == _active);
+    }
+  }
+
+  Future<void> _toggleSound() async {
+    app.ui.sound = !app.ui.sound;
+    _syncSound();
+    setState(() {});
+    await app.saveUi();
   }
 
   void _changed() {
@@ -85,6 +111,7 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
       _sessions.remove(s);
       _active = _active.clamp(0, math.max(0, _sessions.length - 1));
     });
+    _syncSound();
     if (_sessions.isEmpty && mounted) Navigator.pop(context);
   }
 
@@ -106,7 +133,7 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
   }
 
   Future<void> _addMenu() async {
-    final open = _sessions.map((s) => s.peer.id).toSet();
+    final open = _sessions.where((s) => !s.dex).map((s) => s.peer.id).toSet();
     final choices = app.peers.where((p) => !open.contains(p.id)).toList();
     if (choices.isEmpty) {
       showToast(context, 'All paired devices are already open');
@@ -141,27 +168,29 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
   @override
   Widget build(BuildContext context) {
     final active = _sessions.isEmpty ? null : _sessions[_active.clamp(0, _sessions.length - 1)];
+    final screens = _sessions.isEmpty
+        ? const SizedBox.shrink()
+        : _grid && _sessions.length > 1
+            ? _gridView()
+            : IndexedStack(
+                index: _active.clamp(0, _sessions.length - 1),
+                children: [
+                  for (final s in _sessions) SessionView(key: ValueKey(s), session: s, compact: false),
+                ],
+              );
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.f11): _toggleFullscreen,
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-        body: Column(children: [
-          if (!_fullscreen) _topBar(active),
-          Expanded(
-            child: _sessions.isEmpty
-                ? const SizedBox.shrink()
-                : _grid && _sessions.length > 1
-                    ? _gridView()
-                    : IndexedStack(
-                        index: _active.clamp(0, _sessions.length - 1),
-                        children: [
-                          for (final s in _sessions) SessionView(key: ValueKey(s), session: s, compact: false),
-                        ],
-                      ),
-          ),
-        ]),
+        // full screen: the picture only; F11 leaves it (never sent to the device)
+        body: _fullscreen
+            ? screens
+            : Column(children: [
+                _topBar(active),
+                Expanded(child: screens),
+              ]),
       ),
     );
   }
@@ -175,7 +204,9 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
           for (var i = 0; i < n; i++)
             GestureDetector(
               behavior: HitTestBehavior.translucent,
-              onTapDown: (_) => setState(() => _active = i),
+              onTapDown: (_) {
+                if (_active != i) _select(i);
+              },
               child: Container(
                 width: w,
                 height: h,
@@ -214,6 +245,7 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
             _StatsChip(session: active),
             const SizedBox(width: 6),
           ],
+          if (active != null) _SoundButton(session: active, on: app.ui.sound, onPressed: _toggleSound),
           if (_sessions.length > 1)
             IconButton(
               tooltip: _grid ? 'One at a time' : 'Side by side',
@@ -245,13 +277,14 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
         ),
         child: InkWell(
           borderRadius: BorderRadius.circular(Radii.sm),
-          onTap: () => setState(() => _active = i),
+          onTap: () => _select(i),
           child: Padding(
             padding: const EdgeInsets.only(left: 10, right: 2),
             child: Row(children: [
-              Icon(platformIcon(s.peer.platform), size: 16, color: fg),
+              Icon(s.dex ? Icons.desktop_windows_outlined : platformIcon(s.peer.platform), size: 16, color: fg),
               const SizedBox(width: 8),
-              Text(s.peer.name, style: t.labelLarge?.copyWith(color: fg, fontWeight: FontWeight.w500)),
+              Text(s.dex ? '${s.peer.name} · DeX' : s.peer.name,
+                  style: t.labelLarge?.copyWith(color: fg, fontWeight: FontWeight.w500)),
               const SizedBox(width: 8),
               StatusDot(tone, size: 7),
               if (s.direct)
@@ -271,6 +304,36 @@ class _DesktopViewerScreenState extends State<DesktopViewerScreen> {
             ]),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Plays the sound of the screen on show, or not; says why when it can't.
+class _SoundButton extends StatelessWidget {
+  const _SoundButton({required this.session, required this.on, required this.onPressed});
+  final ScreenSession session;
+  final bool on;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = session.sound;
+    final name = session.peer.name;
+    final problem = on ? session.soundProblem : null;
+    final tip = !on
+        ? 'Play $name’s sound here'
+        : problem ??
+            (s.playing
+                ? 'Playing $name’s sound here${s.mutesThere ? ' (its own speaker is silent meanwhile)' : ''}. Click to mute.'
+                : 'Starting $name’s sound… Click to mute.');
+    return IconButton(
+      tooltip: tip,
+      onPressed: onPressed,
+      icon: Icon(
+        !on ? Icons.volume_off_outlined : (problem != null ? Icons.volume_mute_outlined : Icons.volume_up_outlined),
+        size: 20,
+        color: !on ? AppColors.textMuted : (problem != null ? AppColors.warningText : AppColors.text),
       ),
     );
   }
@@ -303,10 +366,32 @@ class _StatsChip extends StatelessWidget {
 
 /// One device's screen: control (+ cursor) channels here, video in the native texture.
 class ScreenSession extends ChangeNotifier {
-  ScreenSession(this.peer);
+  ScreenSession(this.peer, {this.dex = false});
   final PeerView peer;
   AppState get app => AppState.instance;
-  bool get phone => peer.isPhone;
+
+  /// The phone's desktop (DeX) rather than its screen: a desktop, so it takes this PC's
+  /// mouse and keyboard as they are, like a PC does (buttons, hover, right-click menus).
+  final bool dex;
+
+  /// A phone's screen: touch input, drawn as a phone.
+  bool get phone => peer.isPhone && !dex;
+
+  /// The size the desktop is made at: this PC's screen, up to 1920 x 1080 (each pixel more
+  /// is the phone's to encode), as a desktop at its usual density.
+  static Size dexSize() {
+    final displays = WidgetsBinding.instance.platformDispatcher.displays;
+    var sz = displays.isEmpty ? const Size(1920, 1080) : displays.first.size;
+    if (sz.width < sz.height) sz = Size(sz.height, sz.width);
+    if (sz.isEmpty) sz = const Size(1920, 1080);
+    final k = math.min(1.0, math.min(1920 / sz.width, 1080 / sz.height));
+    final w = math.max(1280, (sz.width * k / 16).round() * 16), h = math.max(720, (sz.height * k / 16).round() * 16);
+    return Size(w.toDouble(), h.toDouble());
+  }
+
+  /// Where the phone's own trackpad put the desktop's pointer (drawn here: nothing else
+  /// draws it), until this PC's mouse moves in the picture again.
+  Offset? padPointer;
 
   ViewerChannel? _ctl;
   ViewerChannel? _cur;
@@ -326,22 +411,57 @@ class ScreenSession extends ChangeNotifier {
   bool direct = false;
   bool screenDark = false;
 
+  /// What a phone says about itself: how it takes input, its direct access, its sound.
+  PhoneAbout about = const PhoneAbout();
+
   /// How the device injects input: direct | accessibility | none | off (null = a PC).
-  String? input;
+  String? get input => about.input;
+
+  /// Its sound, played here while this screen is the one on show.
+  late final DeviceSound sound = DeviceSound(peer)..addListener(_notify);
+  bool _audible = false;
   String route = '';
   String decoder = '';
   double fps = 0, kbps = 0;
   int rttMs = -1, videoRttMs = -1, bitrateKbps = 0, skipped = 0;
   bool _gotVideo = false;
 
-  /// Why input won't work right now, or null.
-  String? get inputProblem => switch (input) {
-        'off' => 'Control is turned off on ${peer.name} (Settings → “Let paired devices control this device”).',
-        'none' =>
-          'Touch and keys can’t reach ${peer.name}: plug it into this PC once (USB debugging on) for direct access, '
-              'or turn on Accessibility → Ecosystem on the phone.',
-        _ => null,
-      };
+  /// Why input won't work right now, and what fixes it, or null.
+  String? get inputProblem => inputHint(
+        about,
+        peer.name,
+        pluggedHere: app.isWired(peer.id),
+        setupProblem: app.directProblem(peer.id),
+      );
+
+  /// How this session is named: its device, or the device's desktop.
+  String get title => dex ? '${peer.name} · DeX' : peer.name;
+
+  /// Why the sound that was asked for doesn't play, or null.
+  String? get soundProblem => sound.wanted ? sound.problem : null;
+
+  /// Plays this device's sound here or not: only the screen on show is heard.
+  /// While it does, a "Listen" of the same device (its card) waits.
+  void setAudible(bool on) {
+    if (_audible == on || _disposed) return;
+    _audible = on;
+    if (on) {
+      Listening.instance.claim(peer.id);
+    } else {
+      Listening.instance.release(peer.id);
+    }
+    _applySound();
+  }
+
+  void _applySound() {
+    if (_disposed) return;
+    if (!_audible) {
+      if (sound.wanted) unawaited(sound.stop());
+    } else if (_gotVideo && !sound.playing) {
+      // after the picture: a phone without direct access shares its sound with its screen
+      unawaited(sound.start());
+    }
+  }
 
   String get statsLine {
     if (status != null || error != null) return '';
@@ -377,15 +497,15 @@ class ScreenSession extends ChangeNotifier {
         device: peer.id,
         route: app.routeFor(peer.id),
       );
-      final ctl = await ViewerChannel.open(target, Ch.control, {'clip': true});
+      final ctl = await ViewerChannel.open(target, Ch.control, {'clip': true, if (dex) 'display': 'dex'});
       if (stale()) return ctl.close();
       _ctl = ctl;
       route = ctl.info['route'] as String? ?? '';
       direct = ctl.info['direct'] == true;
-      input = ctl.info['input'] as String?;
+      about = about.merge(ctl.info);
       _subs.add(lines(ctl.stream).listen(_onControlLine,
           onDone: () => _lost('Connection closed'), onError: (Object _) => _lost('Connection lost')));
-      if (!phone) {
+      if (!peer.isPhone) {
         final cur = await ViewerChannel.open(target, Ch.cursor, {'hz': 240});
         if (stale()) return cur.close();
         _cur = cur;
@@ -395,8 +515,12 @@ class ScreenSession extends ChangeNotifier {
         ...app.ui.videoOptions(),
         'codec': 'h264',
         'ack': true,
-        if (phone) 'max_height': app.ui.phoneMaxSide,
+        if (phone) 'max_height': _maxSide,
         if (phone) 'screen_off': app.ui.phoneScreenOff,
+        if (dex) ...() {
+          final sz = dexSize();
+          return {'display': 'dex', 'dex_w': sz.width.round(), 'dex_h': sz.height.round(), 'max_height': sz.width.round()};
+        }(),
         // over the internet, start modestly and let the host climb to what the link carries
         if (route == 'remote') ...{'remote': true, 'start_mbps': 3},
       };
@@ -405,12 +529,13 @@ class ScreenSession extends ChangeNotifier {
       final tid = await v.open(
         port: app.proxyPort,
         hello: jsonEncode(target.hello(Ch.video, opts)),
-        bt709: phone,
+        bt709: peer.isPhone,
         onEvent: _onVideoEvent,
       );
       if (stale()) return; // whatever overtook this closed v
       textureId = tid;
       screenDark = phone && direct && app.ui.phoneScreenOff;
+      padPointer = null;
       _attempt = 0;
       status = 'Waiting for the picture…';
       _ping?.cancel();
@@ -418,7 +543,7 @@ class ScreenSession extends ChangeNotifier {
       _notify();
       unawaited(pushClipboard());
     } on ChannelError catch (e) {
-      if (!stale()) _lost(e.friendly, retry: !(e.reply.contains('unpaired') || e.reply.contains('bad_auth')));
+      if (!stale()) _lost(e.friendly, retry: !e.permanent);
     } catch (e) {
       if (!stale()) _lost(_explain(e));
     }
@@ -468,13 +593,50 @@ class ScreenSession extends ChangeNotifier {
     connect();
   }
 
+  // --------------------------------------------------------- picture size --
+  //
+  // "Sharpest" (phoneMaxSide 0): the phone sends as many pixels as this view shows, and no
+  // more. It scales its own screen (sharp), instead of this PC shrinking a bigger picture
+  // (text shimmers), and both ends have less to encode, carry and decode.
+
+  int _fitSide = 0; // the stream's longer side this view needs (0: not measured yet)
+  Timer? _fitTimer;
+
+  int get _maxSide => app.ui.phoneMaxSide != 0 ? app.ui.phoneMaxSide : _fitSide;
+
+  /// The view shows the phone's screen [side] physical pixels long (its longer side).
+  void fitTo(double side) {
+    if (!phone || side <= 0 || _disposed) return;
+    final want = math.max(480, (side / 32).ceil() * 32);
+    if (_fitSide == 0) {
+      _fitSide = want;
+      if (app.ui.phoneMaxSide == 0 && _video != null) unawaited(setQuality({'max_height': want}));
+      return;
+    }
+    // bigger at once when it would blur, smaller only when it's much smaller (each change
+    // restarts the phone's encoder)
+    final change = want > _fitSide * 1.1 || want < _fitSide * 0.7;
+    _fitTimer?.cancel();
+    _fitTimer = !change
+        ? null
+        : Timer(const Duration(milliseconds: 700), () {
+            _fitSide = want;
+            if (app.ui.phoneMaxSide == 0 && _video != null && !_disposed) {
+              unawaited(setQuality({'max_height': want}));
+            }
+          });
+  }
+
   @override
   void dispose() {
     _disposed = true;
     _retry?.cancel();
+    _fitTimer?.cancel();
     _moveTimer?.cancel(); // a coalesced pointer move would go out after the channels close
     releaseAll();
     _closeChannels();
+    sound.dispose();
+    if (_audible) Listening.instance.release(peer.id);
     super.dispose();
   }
 
@@ -486,9 +648,19 @@ class ScreenSession extends ChangeNotifier {
     if (line.startsWith('INFO ')) {
       try {
         final j = decodeJsonObject(line.substring(5));
-        if (j['input'] is String) input = j['input'] as String;
+        about = about.merge(j);
+        if (j['direct'] is bool) direct = j['direct'] as bool;
         _notify();
       } catch (_) {}
+      return;
+    }
+    if (line.startsWith('POS:')) {
+      final p = line.substring(4).split(',');
+      final x = p.isNotEmpty ? double.tryParse(p[0]) : null, y = p.length > 1 ? double.tryParse(p[1]) : null;
+      if (x != null && y != null) {
+        padPointer = Offset(x, y);
+        _notify();
+      }
       return;
     }
     if (line.startsWith('PONG:')) {
@@ -517,13 +689,14 @@ class ScreenSession extends ChangeNotifier {
         if (fps > 0 && !_gotVideo) {
           _gotVideo = true;
           status = null;
+          _applySound();
         }
         _notify();
       case 'error':
         final msg = e['message']?.toString() ?? 'error';
         if (msg.startsWith('ERR')) {
           final err = ChannelError(msg);
-          _lost(err.friendly, retry: !msg.contains('unpaired'));
+          _lost(err.friendly, retry: !err.permanent);
         } else {
           _lost('Video: $msg');
         }
@@ -544,6 +717,7 @@ class ScreenSession extends ChangeNotifier {
     final w = (j['width'] as num?)?.toDouble(), h = (j['height'] as num?)?.toDouble();
     if (w != null && h != null && w > 0 && h > 0) videoSize = Size(w, h);
     if (j['direct'] == true) direct = true;
+    if (peer.isPhone) about = about.merge(j);
     final st = j['stats'];
     if (st is Map) {
       videoRttMs = (st['rtt_ms'] as num?)?.toInt() ?? videoRttMs;
@@ -553,13 +727,13 @@ class ScreenSession extends ChangeNotifier {
     final s = j['status'];
     if (s is String && !_gotVideo) {
       status = switch (s) {
-        'waiting_consent' =>
-          'Tap “Start now” on ${peer.name} to share its screen.\nTip: plug it into this PC once (USB debugging on) and it will never ask again.',
+        'waiting_consent' || 'waiting_tap' => consentHint(s, about, peer.name),
         'starting' => 'Starting ${peer.name}’s screen…',
         'denied' => 'Screen sharing was declined on ${peer.name}',
         'no_frames' => 'Switching to another capture method…',
         'encoder_failed' => '${peer.name} could not start its video encoder',
         'capture_failed' => '${peer.name} could not capture its screen',
+        'dex_failed' => '${peer.name} could not make a desktop (this Android has no desktop mode for apps like this one)',
         _ => status,
       };
     }
@@ -666,6 +840,10 @@ class ScreenSession extends ChangeNotifier {
       if (_touching) send('TOUCH:move,0,${_xy(n)}');
     } else {
       send('MOVETO:${_xy(n)}');
+      if (padPointer != null) {
+        padPointer = null; // this mouse has the pointer again
+        _notify();
+      }
     }
   }
 
@@ -683,6 +861,7 @@ class ScreenSession extends ChangeNotifier {
     _buttons = buttons;
     _flushMove();
     if (phone) {
+      pinchEnd(); // a click while pinching on the touchpad: the pinch is over
       if (pressed & kPrimaryMouseButton != 0) {
         _touching = true;
         send('TOUCH:down,0,${_xy(n)}');
@@ -721,12 +900,41 @@ class ScreenSession extends ChangeNotifier {
   }
 
   void pointerCancel() {
+    pinchEnd();
     if (_touching) {
       _touching = false;
       send('TOUCH:cancel,0,0,0');
     }
     if (!phone && _buttons != 0) send('RELEASE');
     _buttons = 0;
+  }
+
+  // A touchpad pinch on a phone with direct access: two real fingers spreading or closing
+  // round the pointer (maps, photos, pages zoom as they do in the hand).
+  (Offset, Offset)? _pinchAt; // where the two fingers are
+  static const _pinchBase = 0.22; // the fingers' distance at the start, in phone widths
+
+  bool get canPinch => phone && input == 'direct';
+  bool get pinching => _pinchAt != null;
+
+  /// [n]: the pinch's centre; [scale]: its size against the start.
+  void pinch(Offset n, double scale) {
+    if (_touching) return; // the mouse button is a finger already
+    final span = (_pinchBase * scale).clamp(0.02, 0.95);
+    final a = Offset((n.dx - span / 2).clamp(0.0, 1.0), n.dy);
+    final b = Offset((n.dx + span / 2).clamp(0.0, 1.0), n.dy);
+    final first = _pinchAt == null;
+    _pinchAt = (a, b);
+    send('TOUCH:${first ? 'down' : 'move'},0,${_xy(a)}');
+    send('TOUCH:${first ? 'down' : 'move'},1,${_xy(b)}');
+  }
+
+  void pinchEnd() {
+    final at = _pinchAt;
+    if (at == null) return;
+    _pinchAt = null;
+    send('TOUCH:up,1,${_xy(at.$2)}');
+    send('TOUCH:up,0,${_xy(at.$1)}');
   }
 
   /// [dy] > 0 scrolls up (content moves down), in wheel notches.
@@ -739,6 +947,8 @@ class ScreenSession extends ChangeNotifier {
   final Set<String> _keysDown = {};
 
   KeyEventResult key(KeyEvent e) {
+    // F11 is this viewer's full screen, never the device's: else full screen couldn't be left
+    if (e.logicalKey == LogicalKeyboardKey.f11) return KeyEventResult.ignored;
     final name = keyName(e.physicalKey);
     final ctrl = HardwareKeyboard.instance.isControlPressed;
     final alt = HardwareKeyboard.instance.isAltPressed;
@@ -804,6 +1014,37 @@ class ScreenSession extends ChangeNotifier {
   }
 }
 
+/// An arrow pointer like the system's (white, dark outline), its tip at the top left.
+class _PointerPainter extends CustomPainter {
+  const _PointerPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..moveTo(1, 1)
+      ..lineTo(1, 18.5)
+      ..lineTo(5.2, 14.6)
+      ..lineTo(8.1, 21.4)
+      ..lineTo(11, 20.2)
+      ..lineTo(8.2, 13.6)
+      ..lineTo(13.8, 13.6)
+      ..close();
+    canvas.drawShadow(path, Colors.black, 2, false);
+    canvas.drawPath(path, Paint()..color = Colors.white);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = Colors.black
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_PointerPainter oldDelegate) => false;
+}
+
 /// Engine key names (see engine/win32.py and ShellMain.Keys) for a physical key.
 String? keyName(PhysicalKeyboardKey k) {
   final usb = k.usbHidUsage & 0xFFFF;
@@ -852,6 +1093,7 @@ class _SessionViewState extends State<SessionView> {
   ScreenSession get s => widget.session;
   final FocusNode _focus = FocusNode(debugLabel: 'remote-screen');
   Rect _video = Rect.zero;
+  double _fitAsked = 0; // the picture size last passed to the session (see ScreenSession.fitTo)
   double _corner = 0; // a phone's screen corners (it's drawn as a phone)
   bool _drag = false;
 
@@ -926,6 +1168,13 @@ class _SessionViewState extends State<SessionView> {
             0.0, math.min((box.width - 2 * room) / vs.width, (box.height - 2 * room) / vs.height));
         final w = vs.width * scale, h = vs.height * scale;
         _video = Rect.fromLTWH((box.width - w) / 2, (box.height - h) / 2, w, h);
+        final side = math.max(w, h) * MediaQuery.devicePixelRatioOf(context);
+        if (phone && (side - _fitAsked).abs() >= 1) {
+          _fitAsked = side;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) s.fitTo(side);
+          });
+        }
         _corner = phone ? (math.min(w, h) * 0.075).clamp(4.0, 34.0) : 0;
         final inPhone = phone && w >= 180 && h >= 180;
         return Focus(
@@ -964,9 +1213,16 @@ class _SessionViewState extends State<SessionView> {
                 }
               },
               onPointerPanZoomUpdate: (e) {
+                // a pinch on a phone pinches there (fingers following the pan as well)
+                if (s.canPinch && (s.pinching || (e.scale - 1).abs() > 0.03)) {
+                  final c = _norm(e.localPosition + e.pan, clamp: true);
+                  if (c != null) s.pinch(c, e.scale);
+                  return;
+                }
                 final n = _norm(e.localPosition, clamp: true);
                 if (n != null) s.scroll(n, e.panDelta.dx / 60, e.panDelta.dy / 60);
               },
+              onPointerPanZoomEnd: (_) => s.pinchEnd(),
               child: Stack(children: [
                 Positioned.fill(
                   child: phone
@@ -1003,6 +1259,13 @@ class _SessionViewState extends State<SessionView> {
                       child: Texture(textureId: s.textureId!, filterQuality: FilterQuality.medium),
                     ),
                   ),
+                // the desktop's pointer, moved by the phone's own trackpad
+                if (s.dex && s.padPointer != null && s.textureId != null && !_video.isEmpty)
+                  Positioned(
+                    left: _video.left + s.padPointer!.dx * _video.width - 1,
+                    top: _video.top + s.padPointer!.dy * _video.height - 1,
+                    child: const IgnorePointer(child: CustomPaint(size: Size(16, 24), painter: _PointerPainter())),
+                  ),
                 if (s.status != null || s.error != null)
                   if (inPhone)
                     Positioned.fromRect(rect: _video, child: _overlay(inPhone: true))
@@ -1022,6 +1285,33 @@ class _SessionViewState extends State<SessionView> {
                             borderRadius: BorderRadius.circular(Radii.lg),
                           ),
                           child: Callout(icon: Icons.touch_app_outlined, tone: Tone.warning, title: s.inputProblem!),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (s.soundProblem != null && s.error == null && s.status == null && !widget.compact)
+                  Positioned(
+                    left: Space.md,
+                    right: Space.md,
+                    bottom: Space.md,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 560),
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: AppColors.overlay,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: AppColors.border),
+                          ),
+                          child: Row(mainAxisSize: MainAxisSize.min, children: [
+                            const Icon(Icons.volume_mute_outlined, size: 16, color: AppColors.warningText),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(s.soundProblem!,
+                                  style: Theme.of(context).textTheme.bodySmall?.copyWith(color: AppColors.text)),
+                            ),
+                          ]),
                         ),
                       ),
                     ),
@@ -1052,7 +1342,7 @@ class _SessionViewState extends State<SessionView> {
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                       decoration: BoxDecoration(color: AppColors.scrim, borderRadius: BorderRadius.circular(999)),
-                      child: Text('${s.peer.name}   ${s.statsLine}',
+                      child: Text('${s.title}   ${s.statsLine}',
                           style: Theme.of(context)
                               .textTheme
                               .labelMedium
@@ -1168,10 +1458,11 @@ class _SessionViewState extends State<SessionView> {
             app.ui.fps = 120;
         }
         await app.saveUi();
-        await s.setQuality({'max_height': app.ui.phoneMaxSide, 'fps': app.ui.fps, 'bitrate_mbps': app.ui.bitrateMbps});
+        await s.setQuality({'max_height': s._maxSide, 'fps': app.ui.fps, 'bitrate_mbps': app.ui.bitrateMbps});
       },
       itemBuilder: (_) => [
-        CheckedPopupMenuItem(value: 'native', checked: ui.phoneMaxSide == 0, child: const Text('Full resolution')),
+        CheckedPopupMenuItem(
+            value: 'native', checked: ui.phoneMaxSide == 0, child: const Text('Sharpest (as big as the window)')),
         CheckedPopupMenuItem(value: '1920', checked: ui.phoneMaxSide == 1920, child: const Text('1920 px')),
         CheckedPopupMenuItem(value: '1280', checked: ui.phoneMaxSide == 1280, child: const Text('1280 px (lighter)')),
         const PopupMenuDivider(),
