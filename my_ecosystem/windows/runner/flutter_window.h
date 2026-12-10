@@ -7,6 +7,8 @@
 #include <flutter/standard_method_codec.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -36,8 +38,13 @@ class FlutterWindow : public Win32Window {
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
-  // "ecosystem/windows": files handed over by a second instance (Explorer "Send to").
+  // "ecosystem/windows": files handed over by a second instance (Explorer's
+  // "Send to" and "Send with Ecosystem"). Kept until the Dart side says it
+  // listens ("ready"): a file sent while the app was still starting is not lost.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
+  bool dart_ready_ = false;
+  std::vector<std::string> pending_files_;
+  void DeliverFiles(const std::string& files);
 
   // Remote screens as GPU textures + the remote PC's cursor shape.
   std::unique_ptr<VideoPlugin> video_;

@@ -34,6 +34,19 @@ bool FlutterWindow::OnCreate() {
   channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "ecosystem/windows",
       &flutter::StandardMethodCodec::GetInstance());
+  channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        if (call.method_name() == "ready") {
+          dart_ready_ = true;
+          std::vector<std::string> waiting;
+          waiting.swap(pending_files_);
+          for (const auto& files : waiting) DeliverFiles(files);
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   auto* registrar = flutter::PluginRegistrarManager::GetInstance()
@@ -55,9 +68,19 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::DeliverFiles(const std::string& files) {
+  if (!channel_) return;
+  if (!dart_ready_) {
+    pending_files_.push_back(files);
+    return;
+  }
+  channel_->InvokeMethod("openFiles", std::make_unique<flutter::EncodableValue>(files));
+}
+
 void FlutterWindow::OnDestroy() {
   cursor_ = nullptr;
   video_ = nullptr;
+  if (channel_) channel_->SetMethodCallHandler(nullptr);
   channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -91,9 +114,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case WM_COPYDATA: {
       auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lparam);
-      if (cds && cds->dwData == 0xEC05 && cds->lpData && channel_) {
-        std::string files = Utf8FromUtf16(static_cast<const wchar_t*>(cds->lpData));
-        channel_->InvokeMethod("openFiles", std::make_unique<flutter::EncodableValue>(files));
+      if (cds && cds->dwData == 0xEC05 && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+        // Never trust the terminator of data from another process.
+        const auto* chars = static_cast<const wchar_t*>(cds->lpData);
+        std::wstring wide(chars, wcsnlen(chars, cds->cbData / sizeof(wchar_t)));
+        DeliverFiles(Utf8FromUtf16(wide.c_str()));
         return TRUE;
       }
       break;

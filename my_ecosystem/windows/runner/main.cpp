@@ -20,9 +20,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // one to the front (it may be hidden in the tray).
   ::CreateMutexW(nullptr, TRUE, L"Local\\EcosystemAppSingleInstance");
   if (::GetLastError() == ERROR_ALREADY_EXISTS) {
-    HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Ecosystem");
+    // Explorer starts one process per file for "Send with Ecosystem": all but the
+    // first find the app still starting, its window not made yet. Wait for it.
+    HWND existing = nullptr;
+    for (int i = 0; i < 150 && !existing; ++i) {
+      existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Ecosystem");
+      if (!existing) ::Sleep(100);
+    }
     if (existing) {
-      // Pass on files from Explorer's "Send to" (everything that isn't a --flag).
+      // Pass on files from Explorer (everything that isn't a --flag).
       std::wstring files;
       int argc = 0;
       LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
@@ -38,10 +44,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         cds.dwData = 0xEC05;
         cds.cbData = static_cast<DWORD>((files.size() + 1) * sizeof(wchar_t));
         cds.lpData = const_cast<wchar_t*>(files.c_str());
-        ::SendMessageW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds));
+        DWORD_PTR ignored = 0;
+        ::SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                              SMTO_ABORTIFHUNG, 5000, &ignored);
       }
-      ::ShowWindow(existing, SW_SHOW);
-      ::ShowWindow(existing, SW_RESTORE);
+      // Started by the user (Explorer), so this process may hand the foreground over.
+      DWORD pid = 0;
+      ::GetWindowThreadProcessId(existing, &pid);
+      if (pid) ::AllowSetForegroundWindow(pid);
+      ::ShowWindow(existing, ::IsIconic(existing) ? SW_RESTORE : SW_SHOW);
       ::SetForegroundWindow(existing);
     }
     return EXIT_SUCCESS;

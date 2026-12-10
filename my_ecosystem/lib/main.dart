@@ -11,9 +11,9 @@ import 'core/constants.dart';
 import 'ui/components.dart';
 import 'ui/home_screen.dart';
 import 'ui/pairing.dart';
+import 'ui/send_sheet.dart';
 import 'ui/theme.dart';
 import 'ui/viewer/desktop_viewer.dart';
-import 'ui/widgets.dart';
 
 final navigatorKey = GlobalKey<NavigatorState>();
 final messengerKey = GlobalKey<ScaffoldMessengerState>();
@@ -38,24 +38,43 @@ Future<void> main(List<String> args) async {
       }
     }));
     await windowManager.setPreventClose(true);
-    // Files from Explorer's "Send to -> Ecosystem" while we're already running.
-    const MethodChannel('ecosystem/windows').setMethodCallHandler((call) async {
-      if (call.method == 'openFiles') {
-        await windowManager.show();
-        await windowManager.focus();
-        AppState.instance.offerFiles((call.arguments as String).split('\n'));
-      }
+    // Files from Explorer ("Send with Ecosystem", "Send to") while we're already running.
+    _windowsChannel.setMethodCallHandler((call) async {
+      if (call.method == 'openFiles') _filesArrived((call.arguments as String).split('\n'));
       return null;
     });
   }
   runApp(const EcosystemApp());
-  unawaited(AppState.instance.init().then((_) {
+  unawaited(AppState.instance.init().then((_) async {
     // ...or the files we were started with.
-    AppState.instance.offerFiles(args.where((a) => !a.startsWith('--')).toList());
+    _filesArrived(args.where((a) => !a.startsWith('--')).toList());
+    // Files that other processes handed over while the app was starting.
+    if (Platform.isWindows) unawaited(_windowsChannel.invokeMethod('ready'));
     // --open=<device name or id> [--mode=wired|wireless|remote]: straight to that screen (desktop shortcuts).
     final open = args.where((a) => a.startsWith('--open=')).map((a) => a.substring(7)).firstOrNull;
     if (open != null && Platform.isWindows) unawaited(_openAtStart(open, args));
   }));
+}
+
+const _windowsChannel = MethodChannel('ecosystem/windows');
+final _arriving = <String>[];
+Timer? _gather;
+
+/// Explorer starts one process per selected file ("Send with Ecosystem"): each
+/// hands its file over on its own. Files that arrive close together are one offer.
+void _filesArrived(List<String> paths) {
+  _arriving.addAll(paths.where((p) => p.trim().isNotEmpty));
+  if (_arriving.isEmpty) return;
+  _gather?.cancel();
+  _gather = Timer(const Duration(milliseconds: 700), () async {
+    final files = List<String>.of(_arriving);
+    _arriving.clear();
+    if (Platform.isWindows) {
+      await windowManager.show();
+      await windowManager.focus();
+    }
+    AppState.instance.offerFiles(files);
+  });
 }
 
 Future<void> _openAtStart(String who, List<String> args) async {
@@ -124,7 +143,7 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
       final ctx = navigatorKey.currentContext;
       if (ctx != null && ctx.mounted) await showPairRequest(ctx, e);
     }));
-    _subs.add(app.sharedFiles.listen(_chooseTarget));
+    _subs.add(app.shared.listen(_chooseTarget));
     if (Platform.isWindows) {
       windowManager.addListener(this);
       trayManager.addListener(this);
@@ -251,47 +270,18 @@ class _RootState extends State<_Root> with WindowListener, TrayListener {
     }
   }
 
-  /// Files shared to Ecosystem from another Android app: pick a device.
-  Future<void> _chooseTarget(List<String> paths) async {
+  /// Files (or a link) shared to Ecosystem from another app or from Explorer: pick devices.
+  Future<void> _chooseTarget(SharedContent what) async {
     for (var i = 0; i < 50 && !app.ready; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    final ctx = navigatorKey.currentContext;
-    if (ctx == null || !ctx.mounted || paths.isEmpty) return;
-    final peers = app.peers;
-    final id = await showModalBottomSheet<String>(
-      context: ctx,
-      builder: (c) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(Space.lg, 0, Space.lg, Space.lg),
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Text('Send ${paths.length} file(s) to…', style: Theme.of(c).textTheme.titleLarge),
-            const SizedBox(height: Space.md),
-            if (peers.isEmpty)
-              const EmptyState(icon: Icons.devices_other_outlined, title: 'No paired devices yet', message: 'Pair one first.')
-            else
-              SettingsGroup(children: [
-                for (final p in peers)
-                  SettingsTile(
-                    icon: platformIcon(p.platform),
-                    iconTone: app.available(p.id) ? Tone.accent : Tone.neutral,
-                    title: p.name,
-                    subtitle: app.available(p.id) ? 'Reachable now' : 'Not reachable on the current connection',
-                    trailing: const Icon(Icons.chevron_right, color: AppColors.textFaint),
-                    onTap: () => Navigator.pop(c, p.id),
-                  ),
-              ]),
-          ]),
-        ),
-      ),
-    );
-    if (id == null) return;
-    try {
-      await app.sendFiles(id, paths);
-      app.toast('Sending ${paths.length} file(s)…');
-    } catch (e) {
-      app.toast(e.toString().replaceFirst('Exception: ', ''));
+    // The device list needs a moment to know what's reachable right after a start.
+    if (app.peers.isNotEmpty && !app.peers.any((p) => app.available(p.id))) {
+      await app.refresh().timeout(const Duration(seconds: 3), onTimeout: () {});
     }
+    final ctx = navigatorKey.currentContext;
+    if (ctx == null || !ctx.mounted) return;
+    await chooseAndSend(ctx, what);
   }
 
   @override

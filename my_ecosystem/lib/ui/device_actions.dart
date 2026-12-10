@@ -37,6 +37,9 @@ Future<void> ringDevice(PeerView p, {bool on = true}) => sendControlLine(p, on ?
 Future<bool> sendClipboard(PeerView p) async {
   final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
   if (text == null || text.isEmpty) return false;
-  await sendControlLine(p, 'CLIP:${base64Encode(utf8.encode(text))}');
+  await sendText(p, text);
   return true;
 }
+
+/// Puts [text] on [p]'s clipboard (a link shared from another app, say).
+Future<void> sendText(PeerView p, String text) => sendControlLine(p, 'CLIP:${base64Encode(utf8.encode(text))}');
