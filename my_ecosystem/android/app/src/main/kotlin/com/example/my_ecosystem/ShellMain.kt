@@ -36,10 +36,15 @@ import kotlin.system.exitProcess
 /**
  * Ecosystem's "direct access" helper.
  *
- * A paired PC starts it once per phone boot over USB:
+ * A paired PC starts it once per phone boot over USB (the app itself starts it
+ * again later through the phone's own adb, see [ShellLink.revive]):
  *
- *     CLASSPATH=<this apk> setsid app_process /system/bin --nice-name=ecosystem_shell \
- *         com.example.my_ecosystem.ShellMain <token>
+ *     trap '' HUP; CLASSPATH=<this apk> setsid app_process /system/bin \
+ *         --nice-name=ecosystem_shell com.example.my_ecosystem.ShellMain <token> <package> &
+ *
+ * The `trap` matters when adbd runs the command on a terminal: the shell exits at
+ * once, and the hang-up that follows would end the new process before `setsid`
+ * has taken it out of the terminal's session.
  *
  * It runs as Android's `shell` user (the same mechanism scrcpy and Shizuku
  * use), which may mirror the screen and inject input without asking: no
@@ -48,8 +53,10 @@ import kotlin.system.exitProcess
  *
  * It only listens on 127.0.0.1 and every request must carry the app's secret
  * token, so only the Ecosystem app on this phone can use it (the app forwards
- * authenticated sessions of paired devices). It exits when the app is updated
- * or uninstalled, and restores the screen on exit.
+ * authenticated sessions of paired devices). When the app is updated it starts
+ * the new version's helper in its place, so direct access lasts until the
+ * phone restarts; it exits when the app is uninstalled, and restores the
+ * screen on exit. It can also capture the phone's sound ([ShellAudio]).
  */
 object ShellMain {
     const val PORT = 47809
@@ -93,6 +100,10 @@ object ShellMain {
             Looper.prepareMainLooper()
         } catch (_: Exception) {
         }
+        // app_process kills the whole process on any uncaught exception: one failing session
+        // (a capture method this Android lacks, a codec error) would end direct access until
+        // the next restart. Log it and lose just that thread.
+        Thread.setDefaultUncaughtExceptionHandler { t, e -> log("thread ${t.name} failed: $e") }
         Workarounds.apply()
 
         // Replace an older helper (other app version / token), keep an identical one.
@@ -132,12 +143,20 @@ object ShellMain {
         thread(name = "capture-test", isDaemon = true) { CaptureTest.run() }
 
         thread(name = "watch", isDaemon = true) {
-            // The app was updated or removed: this code is gone, leave cleanly.
             while (true) {
                 Thread.sleep(3000)
                 if (apk.isNotEmpty() && !File(apk).exists()) {
-                    log("apk gone, exiting")
+                    // The app was updated (new APK path) or removed: this code is gone. After an
+                    // update, start the new version's helper, so direct access survives updates
+                    // without plugging the phone in again.
                     Sessions.restore()
+                    val next = newApk()
+                    if (next != null) {
+                        log("app updated: restarting from $next")
+                        relaunch(next)
+                    } else {
+                        log("app removed, exiting")
+                    }
                     exitProcess(0)
                 }
                 Sessions.tick()
@@ -155,7 +174,14 @@ object ShellMain {
                 thread(isDaemon = true) { handle(s) }
             }
         }
-        Looper.loop()
+        while (true) {
+            try {
+                Looper.loop()
+                break // the looper was told to quit
+            } catch (e: Throwable) {
+                log("main loop: $e") // keep serving: a failed callback mustn't end the helper
+            }
+        }
     }
 
     /** Lists the hidden display / input APIs this Android build has (diagnostics). */
@@ -193,6 +219,31 @@ object ShellMain {
         }
     }
 
+    /**
+     * The installed APK after an update (`pm path` lists base.apk and any splits);
+     * null when the app is gone. The package manager may need a moment, so it's
+     * asked a few times.
+     */
+    private fun newApk(): String? {
+        for (i in 0 until 20) {
+            val paths = sh("pm path $pkg").lines().map { it.trim().removePrefix("package:") }
+                .filter { it.endsWith(".apk") }
+            val base = paths.firstOrNull { it.endsWith("/base.apk") } ?: paths.firstOrNull()
+            if (base != null && base != apk && File(base).exists()) return base
+            Thread.sleep(500)
+        }
+        return null
+    }
+
+    /** Starts the helper from [path] exactly the way the PC does over adb; it replaces this one. */
+    private fun relaunch(path: String) {
+        val q = { s: String -> "'" + s.replace("'", "'\\''") + "'" }
+        sh("trap '' HUP; CLASSPATH=${q(path)} setsid app_process /system/bin --nice-name=ecosystem_shell " +
+            "com.example.my_ecosystem.ShellMain ${q(token)} ${q(pkg)} " +
+            "> /data/local/tmp/ecosystem_shell.log 2>&1 < /dev/null &")
+        Thread.sleep(300)
+    }
+
     private fun hash(t: String): String =
         MessageDigest.getInstance("SHA-256").digest(t.toByteArray()).joinToString("") { "%02x".format(it) }.take(16)
 
@@ -228,7 +279,7 @@ object ShellMain {
             if (ch == "ping") {
                 val j = JSONObject().put("pid", android.os.Process.myPid()).put("apk", apk).put("tk", hash(token))
                     .put("sdk", Build.VERSION.SDK_INT).put("inject", Input.allowed).put("panel", Power.supported)
-                    .put("uptime", (System.currentTimeMillis() - started) / 1000)
+                    .put("audio", ShellAudio.supported).put("uptime", (System.currentTimeMillis() - started) / 1000)
                 captureWorks?.let { j.put("capture", it) }
                 write(out, "OK $j")
                 s.close()
@@ -242,6 +293,7 @@ object ShellMain {
             s.soTimeout = 0
             when (ch) {
                 "video" -> {
+                    if (hello.optString("display") == "dex") return dexVideo(s, input, out, hello)
                     write(out, "OK ${info("video").put("codec", "h264")}")
                     Sessions.begin(hello.optBoolean("screen_off", false))
                     try {
@@ -251,8 +303,24 @@ object ShellMain {
                     }
                 }
                 "control" -> {
-                    write(out, "OK ${info("control")}")
-                    Control(out).run(input)
+                    val dex = hello.optString("display") == "dex"
+                    val i = info("control").put("inject", Input.allowed)
+                    if (dex) i.put("display", "dex").put("screen_w", DexDisplay.width).put("screen_h", DexDisplay.height)
+                    write(out, "OK $i")
+                    Control(out, dex).run(input)
+                }
+                "audio" -> {
+                    // everything the phone plays; it goes quiet meanwhile and the viewer plays it
+                    val rec = try {
+                        ShellAudio.record()
+                    } catch (e: Throwable) {
+                        log("audio: $e")
+                        write(out, "ERR audio_unavailable")
+                        return
+                    }
+                    write(out, "OK " + JSONObject().put("ch", "audio").put("codec", "opus").put("source", "output")
+                        .put("direct", true))
+                    AudioStream(out, input, rec, "output", hello, ::log, ShellAudio::start).run()
                 }
                 "session" -> {
                     // The app captures the screen itself; we keep the phone awake / dark meanwhile.
@@ -279,6 +347,24 @@ object ShellMain {
                 s.close()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    /**
+     * The desktop display (DeX on Samsung One UI 8+) shown on a PC: made at the size the PC
+     * asks for (its monitor), kept awake like any session ([Sessions]).
+     */
+    private fun dexVideo(s: Socket, input: java.io.InputStream, out: OutputStream, hello: JSONObject) {
+        val (w, h, dpi) = DexDisplay.sizeFor(hello.optInt("dex_w", 1920), hello.optInt("dex_h", 1080), hello.optInt("dex_dpi", 0))
+        val capture = DexCapture(w, h, dpi)
+        write(out, "OK ${info("video").put("codec", "h264").put("display", "dex").put("screen_w", w).put("screen_h", h)
+            .put("dpi", dpi)}")
+        Sessions.begin(hello.optBoolean("screen_off", false))
+        try {
+            VideoStream(s, input, out, hello, capture, ::log).run()
+        } finally {
+            capture.close()
+            Sessions.end()
         }
     }
 
@@ -354,8 +440,13 @@ object ShellMain {
 
     // ============================================================= control ==
 
-    /** Same text protocol as the app's control channel; input is injected like real touches / keys. */
-    class Control(private val out: OutputStream) {
+    /**
+     * Same text protocol as the app's control channel; input is injected like real touches / keys.
+     * [dex]: it goes to the desktop display ([DexDisplay]) instead, the mouse as a real mouse
+     * (hover, buttons, right-click menus) - from a PC's DeX window (MOVETO, absolute) or a
+     * trackpad (MOVE, relative: the PC draws that pointer from the POS lines it gets).
+     */
+    class Control(private val out: OutputStream, private val dex: Boolean = false) {
         private class Pointer(val id: Int, var x: Float, var y: Float)
 
         private val pointers = ArrayList<Pointer>()
@@ -364,13 +455,40 @@ object ShellMain {
         private var sizeAt = 0L
         private val held = HashSet<Int>()
         private var meta = 0
+        private var mouse = false // this session uses the virtual mouse (trackpad mode)
+        private var mouseFailed = false
+
+        /** The virtual mouse, made on first use; false (said once) where UHID isn't there. */
+        private fun mouse(): Boolean {
+            if (mouse) return true
+            if (mouseFailed) return false
+            mouse = UhidMouse.acquire()
+            if (!mouse) {
+                mouseFailed = true
+                reply("ERR mouse_unavailable")
+            }
+            return mouse
+        }
+
+        // dex: the desktop's mouse (buttons held, since when), and where others' moves are told
+        private var buttons = 0
+        private var mouseDown = 0L
+        private var pressed = false // between the mouse's DOWN and UP (one gesture, one down time)
+        private val cursorWatch: (Control, Float, Float) -> Unit = { from, x, y -> if (from !== this) tellCursor(x, y) }
+        private var toldAt = 0L
 
         fun run(input: java.io.InputStream) {
+            if (dex) DexDisplay.watchers.add(cursorWatch)
             try {
                 while (true) {
                     val line = VideoStream.readLine(input)
                     if (line.isNotEmpty()) {
                         try {
+                            if (dex) {
+                                // no desktop display (yet / anymore): nothing to send input to
+                                if (DexDisplay.id < 0) continue
+                                Input.target.set(DexDisplay.id)
+                            }
                             handle(line)
                         } catch (e: Exception) {
                             if (e is SecurityException) reply("ERR inject_denied")
@@ -379,13 +497,91 @@ object ShellMain {
                 }
             } catch (_: Exception) {
             } finally {
+                if (dex) DexDisplay.watchers.remove(cursorWatch)
                 releaseAll()
+                if (mouse) {
+                    mouse = false
+                    UhidMouse.release()
+                }
+                Input.target.remove()
             }
+        }
+
+        /** A trackpad moved the desktop's pointer: where to draw it (paced to ~60 per second). */
+        private fun tellCursor(x: Float, y: Float) {
+            val now = SystemClock.uptimeMillis()
+            if (now - toldAt < 15) return
+            toldAt = now
+            val w = DexDisplay.width.coerceAtLeast(1)
+            val h = DexDisplay.height.coerceAtLeast(1)
+            try {
+                reply("POS:${"%.4f".format(java.util.Locale.ROOT, x / w)},${"%.4f".format(java.util.Locale.ROOT, y / h)}")
+            } catch (_: Exception) {
+            }
+        }
+
+        /** The desktop's mouse at (x, y): hovering, or dragging with buttons held. */
+        private fun mouseAt(x: Float, y: Float) {
+            mouseEvent(if (buttons != 0) MotionEvent.ACTION_MOVE else MotionEvent.ACTION_HOVER_MOVE, x, y)
+        }
+
+        private fun mouseButton(name: String, down: Boolean) {
+            // a mouse's side buttons are keys on Android (a real mouse's become BACK / FORWARD)
+            when (name) {
+                "x1", "back" -> return Input.key(if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+                "x2", "forward" -> return Input.key(if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD, 0)
+            }
+            val b = when (name) {
+                "right" -> MotionEvent.BUTTON_SECONDARY
+                "middle" -> MotionEvent.BUTTON_TERTIARY
+                else -> MotionEvent.BUTTON_PRIMARY
+            }
+            val x = DexDisplay.cursorX
+            val y = DexDisplay.cursorY
+            if (down) {
+                if (buttons and b != 0) return
+                val first = buttons == 0
+                buttons = buttons or b
+                if (first) {
+                    mouseDown = SystemClock.uptimeMillis()
+                    pressed = true
+                    mouseEvent(MotionEvent.ACTION_DOWN, x, y)
+                }
+                mouseEvent(MotionEvent.ACTION_BUTTON_PRESS, x, y, b)
+            } else {
+                if (buttons and b == 0) return
+                buttons = buttons and b.inv()
+                mouseEvent(MotionEvent.ACTION_BUTTON_RELEASE, x, y, b)
+                if (buttons == 0) {
+                    mouseEvent(MotionEvent.ACTION_UP, x, y)
+                    pressed = false
+                }
+            }
+        }
+
+        /** One event of the desktop's mouse; all of a press (DOWN ... UP) share its down time, like a real mouse's. */
+        private fun mouseEvent(action: Int, x: Float, y: Float, actionButton: Int = 0) {
+            val now = SystemClock.uptimeMillis()
+            val props = arrayOf(MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE })
+            val coords = arrayOf(MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = if (buttons != 0 || action == MotionEvent.ACTION_UP) 1f else 0f
+            })
+            val e = MotionEvent.obtain(if (pressed) mouseDown else now, now,
+                action, 1, props, coords, 0, buttons, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0)
+            if (actionButton != 0) Input.setActionButton(e, actionButton)
+            Input.inject(e)
+            e.recycle()
         }
 
         private fun reply(s: String) = write(out, s)
 
         private fun px(nx: String, ny: String): Pair<Float, Float> {
+            if (dex) {
+                return Pair(nx.toFloat().coerceIn(0f, 1f) * (DexDisplay.width - 1).coerceAtLeast(0),
+                    ny.toFloat().coerceIn(0f, 1f) * (DexDisplay.height - 1).coerceAtLeast(0))
+            }
             val now = SystemClock.uptimeMillis()
             if (now - sizeAt > 500) {
                 size = DisplayReader.get()
@@ -411,8 +607,53 @@ object ShellMain {
                 "SCROLL", "HSCROLL" -> {
                     val p = v.split(',')
                     val n = p[0].toFloatOrNull() ?: 0f
-                    val (x, y) = if (p.size >= 3) px(p[1], p[2]) else Pair(size.w / 2f, size.h / 2f)
-                    scroll(x, y, if (cmd == "SCROLL") n else 0f, if (cmd == "HSCROLL") n else 0f)
+                    if (p.size < 3 && dex) {
+                        // a trackpad on the desktop: where its pointer is
+                        scroll(DexDisplay.cursorX, DexDisplay.cursorY, if (cmd == "SCROLL") n else 0f, if (cmd == "HSCROLL") n else 0f)
+                    } else if (p.size < 3 && mouse) {
+                        // trackpad: the wheel turns where the pointer is
+                        UhidMouse.wheel(if (cmd == "SCROLL") n else 0f, if (cmd == "HSCROLL") n else 0f)
+                    } else {
+                        val (x, y) = if (p.size >= 3) px(p[1], p[2]) else Pair(size.w / 2f, size.h / 2f)
+                        scroll(x, y, if (cmd == "SCROLL") n else 0f, if (cmd == "HSCROLL") n else 0f)
+                    }
+                }
+                // Trackpad mode (no picture on the other side): a mouse pointer, moved by (dx, dy).
+                "MOVE" -> {
+                    val p = v.split(',')
+                    if (p.size < 2) return
+                    val dx = p[0].toFloatOrNull() ?: 0f
+                    val dy = p[1].toFloatOrNull() ?: 0f
+                    if (dex) {
+                        val (x, y) = DexDisplay.moveCursor(dx, dy)
+                        mouseAt(x, y)
+                        for (w in DexDisplay.watchers) w(this, x, y)
+                    } else if (mouse()) {
+                        UhidMouse.move(dx, dy)
+                    }
+                }
+                // the desktop's window on a PC: the mouse where the PC's is
+                "MOVETO" -> if (dex) {
+                    val p = v.split(',')
+                    if (p.size >= 2) {
+                        val (x, y) = px(p[0], p[1])
+                        DexDisplay.cursorX = x
+                        DexDisplay.cursorY = y
+                        mouseAt(x, y)
+                    }
+                }
+                "DOWN", "UP" -> {
+                    val b = v.trim().lowercase().ifEmpty { "left" }
+                    if (dex) mouseButton(b, cmd == "DOWN") else if (mouse()) UhidMouse.button(b, cmd == "DOWN")
+                }
+                "CLICK" -> {
+                    val b = v.trim().lowercase().ifEmpty { "left" }
+                    if (dex) {
+                        mouseButton(b, true)
+                        mouseButton(b, false)
+                    } else if (mouse()) {
+                        UhidMouse.click(b)
+                    }
                 }
                 "TYPE" -> Input.text(v)
                 "KEY" -> combo(v.trim().lowercase())
@@ -549,6 +790,10 @@ object ShellMain {
                 "screen_on" -> Sessions.setDark(false)
                 "rotate" -> exec("settings put system accelerometer_rotation 0; " +
                     "settings put system user_rotation ${(DisplayReader.get().rotation + 1) % 4}")
+                // finding a lost phone whose location services are off (a controlling device could
+                // switch them on by touch anyway)
+                "location_on" -> exec("cmd location set-location-enabled true 2>/dev/null || " +
+                    "settings put secure location_mode 3")
             }
         }
 
@@ -560,6 +805,12 @@ object ShellMain {
             for (k in held.toList()) Input.key(KeyEvent.ACTION_UP, k, 0)
             held.clear()
             meta = 0
+            if (mouse) UhidMouse.letGo()
+            if (dex && pressed && DexDisplay.id >= 0) {
+                buttons = 0
+                mouseEvent(MotionEvent.ACTION_CANCEL, DexDisplay.cursorX, DexDisplay.cursorY)
+                pressed = false
+            }
         }
 
         private fun exec(cmd: String) {
@@ -676,8 +927,42 @@ object Input {
         e.recycle()
     }
 
+    /** The display this thread's events go to: a desktop display's id, or 0 for the phone's screen. */
+    val target: ThreadLocal<Int> = ThreadLocal.withInitial { 0 }
+
+    private val setDisplayId: java.lang.reflect.Method? by lazy {
+        try {
+            InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private val actionButton: java.lang.reflect.Method? by lazy {
+        try {
+            MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Which button a BUTTON_PRESS / BUTTON_RELEASE is about (hidden API). */
+    fun setActionButton(e: MotionEvent, button: Int) {
+        try {
+            actionButton?.invoke(e, button)
+        } catch (_: Exception) {
+        }
+    }
+
     fun inject(e: InputEvent): Boolean {
         val m = injectMethod ?: return false
+        val display = target.get() ?: 0
+        if (display > 0) {
+            try {
+                setDisplayId?.invoke(e, display)
+            } catch (_: Exception) {
+            }
+        }
         return try {
             m.invoke(manager, e, 0) as Boolean // async: lowest latency, order is kept
         } catch (t: java.lang.reflect.InvocationTargetException) {
@@ -1099,12 +1384,26 @@ object Svc {
 
 /** Framework code expects an app process; give it the minimum (same idea as scrcpy's workarounds). */
 object Workarounds {
+    /** The process's ActivityThread (null if it couldn't be made). */
+    @Volatile var thread: Any? = null
+        private set
+
+    /** The system context, for framework classes that need one (sound capture). */
+    fun systemContext(): android.content.Context? = try {
+        thread?.let { Class.forName("android.app.ActivityThread").getDeclaredMethod("getSystemContext").invoke(it) }
+            as android.content.Context?
+    } catch (e: Throwable) {
+        ShellMain.log("system context: $e")
+        null
+    }
+
     fun apply() {
         try {
             val at = Class.forName("android.app.ActivityThread")
             val ctor = at.getDeclaredConstructor()
             ctor.isAccessible = true
             val thread = ctor.newInstance()
+            this.thread = thread
             at.getDeclaredField("sCurrentActivityThread").apply { isAccessible = true }.set(null, thread)
             at.getDeclaredField("mSystemThread").apply { isAccessible = true }.setBoolean(thread, true)
             if (Build.VERSION.SDK_INT >= 31) {

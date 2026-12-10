@@ -79,17 +79,40 @@ object ShellLink {
         }
     }
 
-    /** Helper status (pid, sdk, inject, panel), refreshed in the background; null = not running. */
-    fun status(): JSONObject? {
+    @Volatile private var adbListening = false
+
+    /**
+     * Helper status (pid, sdk, inject, panel, audio), refreshed in the background; null = not
+     * running. A helper that ought to run (set up this boot, not stopped here) is started again
+     * on the way, when this app can (see [revive]).
+     */
+    fun status(ctx: Context): JSONObject? {
         val now = System.currentTimeMillis()
         if (now - checkedAt > 3000) {
             checkedAt = now
-            thread(isDaemon = true) { cached = ping() }
+            val app = ctx.applicationContext
+            thread(isDaemon = true) {
+                cached = ping(app)
+                adbListening = AdbLocal.listening()
+                if (cached == null && adbListening && keepUnplugged(app) && adbAllowed(app)) revive(app)
+            }
         }
         return cached
     }
 
-    fun ping(): JSONObject? = try {
+    /** adb over TCP is on (a PC turned it on for [keepUnplugged]), as last checked by [status]. */
+    val adbTcp get() = adbListening
+
+    /** [directState] as told to the user and to other devices, plus "standby": not running right
+     *  now, but this app starts it again the moment it's needed. */
+    fun reportedState(ctx: Context, running: JSONObject?): String {
+        val st = directState(ctx, running)
+        val ready = adbListening && keepUnplugged(ctx) && adbAllowed(ctx)
+        return if ((st == "stopped" || st == "updated") && ready) "standby" else st
+    }
+
+    /** Asks the helper directly (blocks up to ~2 s); null = not running. */
+    fun ping(ctx: Context? = null): JSONObject? = try {
         Socket().use { s ->
             s.connect(InetSocketAddress("127.0.0.1", ShellMain.PORT), 400)
             s.soTimeout = 1500
@@ -99,11 +122,126 @@ object ShellLink {
         }
     } catch (_: Exception) {
         null
-    }
+    }?.also { if (ctx != null) remember(ctx) }
 
     fun quit(ctx: Context) {
+        prefs(ctx).edit().putBoolean("stopped_here", true).apply()
         open(ctx, "quit", JSONObject())?.first?.close()
         cached = null
+    }
+
+    // Keeping direct access after the cable comes out (until the phone restarts): the
+    // PC turns on adb over TCP during the wired setup, and this app restarts the helper
+    // through it whenever adbd took it along (see AdbLocal).
+
+    /** The user's choice (on unless turned off): the PC reads it before turning on adb over TCP. */
+    fun keepUnplugged(ctx: Context) = prefs(ctx).getBoolean("keep_unplugged", true)
+
+    fun setKeepUnplugged(ctx: Context, on: Boolean) {
+        prefs(ctx).edit().putBoolean("keep_unplugged", on).apply()
+    }
+
+    /** This app's adb key was allowed here, so it can start the helper itself. */
+    fun adbAllowed(ctx: Context) = prefs(ctx).getBoolean("adb_allowed", false)
+
+    @Volatile private var revivedAt = 0L
+
+    /** The helper, running - started again first if it ought to run and this app can (blocks up to ~4 s). */
+    fun ensure(ctx: Context): JSONObject? = ping(ctx) ?: if (revive(ctx)) cached else null
+
+    /**
+     * Starts the helper again through the phone's own adb, the way the PC does: after
+     * adbd took it along (unplugging restarts adbd on many phones), after an update the
+     * helper couldn't follow, after Android closed it. [askUser]: this app's key may still
+     * need the user's OK (the phone shows its "Allow USB debugging?" prompt).
+     * Blocks up to ~4 s (a minute when asking); true when the helper runs.
+     */
+    @Synchronized
+    fun revive(ctx: Context, askUser: Boolean = false): Boolean {
+        ping(ctx)?.let {
+            cached = it
+            if (!askUser || adbAllowed(ctx)) return true
+        }
+        if (!keepUnplugged(ctx) || !allowControl(ctx)) return false
+        if (!askUser) {
+            if (!adbAllowed(ctx)) return false
+            val st = directState(ctx, null)
+            if (st != "stopped" && st != "updated") return false
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - revivedAt < 15_000) return false // it just failed: don't hammer adbd
+            revivedAt = now
+        }
+        val q = { s: String -> "'" + s.replace("'", "'\\''") + "'" }
+        // `trap '' HUP` first: adbd may run this on a terminal (it does for this plain
+        // "shell:" request on an API 37 emulator), and the shell exits right after starting the
+        // helper - the hang-up that follows would end the helper before `setsid` takes it
+        // out of that terminal's session (tested: 0 of 6 survive without it, 6 of 6 with).
+        val start = if (ping() != null) "echo running" else
+            "trap '' HUP; CLASSPATH=${q(ctx.applicationInfo.sourceDir)} setsid app_process /system/bin " +
+                "--nice-name=ecosystem_shell com.example.my_ecosystem.ShellMain ${q(token(ctx))} " +
+                "${q(ctx.packageName)} > /data/local/tmp/ecosystem_shell.log 2>&1 < /dev/null &"
+        val (res, detail) = AdbLocal.shell(ctx, start, askUser)
+        android.util.Log.i("Ecosystem", "direct access restart: $res $detail")
+        when (res) {
+            AdbLocal.Result.OK -> prefs(ctx).edit().putBoolean("adb_allowed", true).apply()
+            AdbLocal.Result.NOT_ALLOWED -> prefs(ctx).edit().putBoolean("adb_allowed", false).apply()
+            else -> {}
+        }
+        if (res != AdbLocal.Result.OK) return false
+        for (i in 0 until 20) {
+            ping(ctx)?.let {
+                cached = it
+                checkedAt = System.currentTimeMillis()
+                return true
+            }
+            Thread.sleep(200)
+        }
+        return false
+    }
+
+    // Remembering that the helper ran lets "not running" say why, instead of
+    // always "plug it in": the phone restarted, the app was updated, ...
+
+    private fun bootCount(ctx: Context): Int =
+        Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, -1)
+
+    private fun bootTime(): Long = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime()
+
+    private fun remember(ctx: Context) {
+        val p = prefs(ctx)
+        val boot = bootCount(ctx)
+        val apk = ctx.applicationInfo.sourceDir
+        val same = p.getInt("seen_boot", -2) == boot && p.getString("seen_apk", null) == apk &&
+            Math.abs(p.getLong("seen_boot_time", 0) - bootTime()) < 120_000 && !p.getBoolean("stopped_here", false)
+        if (same) return
+        p.edit().putInt("seen_boot", boot).putLong("seen_boot_time", bootTime()).putString("seen_apk", apk)
+            .putLong("seen_at", System.currentTimeMillis()).putBoolean("stopped_here", false).apply()
+    }
+
+    /**
+     * Direct access on this phone, for messages on both sides:
+     *  - on: the helper runs (given its [ping] / [status] result)
+     *  - off: control by paired devices is turned off here, so no PC starts it
+     *  - never: no PC has started it yet
+     *  - restarted: it ran, but the phone restarted since (a PC must start it again)
+     *  - updated: the app was updated and the helper couldn't follow
+     *  - stopped_here: turned off in the app
+     *  - stopped: it ran during this boot and something closed it
+     */
+    fun directState(ctx: Context, running: JSONObject?): String {
+        if (running != null) return "on"
+        if (!allowControl(ctx)) return "off"
+        val p = prefs(ctx)
+        if (p.getLong("seen_at", 0L) == 0L) return "never"
+        val boot = bootCount(ctx)
+        val restarted = if (boot >= 0 && p.getInt("seen_boot", -2) >= 0) p.getInt("seen_boot", -2) != boot
+        else Math.abs(p.getLong("seen_boot_time", 0) - bootTime()) > 120_000
+        return when {
+            restarted -> "restarted"
+            p.getBoolean("stopped_here", false) -> "stopped_here"
+            p.getString("seen_apk", null) != ctx.applicationInfo.sourceDir -> "updated"
+            else -> "stopped"
+        }
     }
 }
 
@@ -120,13 +258,30 @@ class DirectInfoProvider : ContentProvider() {
         val uid = Binder.getCallingUid()
         if (uid != 2000 && uid != 0) return null
         val ctx = context ?: return null
-        val c = MatrixCursor(arrayOf("token", "apk", "pkg", "sdk", "control", "a11y"))
+        val c = MatrixCursor(arrayOf("token", "apk", "pkg", "sdk", "control", "a11y", "keep", "adb_allowed"))
         c.addRow(arrayOf<Any>(
             ShellLink.token(ctx), ctx.applicationInfo.sourceDir, ctx.packageName, Build.VERSION.SDK_INT,
             if (ShellLink.allowControl(ctx)) 1 else 0,
             "${ctx.packageName}/${InputService::class.java.name}",
+            if (ShellLink.keepUnplugged(ctx)) 1 else 0,
+            if (ShellLink.adbAllowed(ctx)) 1 else 0,
         ))
         return c
+    }
+
+    /**
+     * `content call --uri content://com.example.my_ecosystem.direct --method keep`: the PC,
+     * having turned on adb over TCP, asks the app to get its own adb key allowed (the phone
+     * shows its prompt while the user is at the cable), so it can restart the helper later.
+     */
+    override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
+        val uid = Binder.getCallingUid()
+        if (uid != 2000 && uid != 0) return null
+        val ctx = context?.applicationContext ?: return null
+        if (method == "keep" && ShellLink.keepUnplugged(ctx) && !ShellLink.adbAllowed(ctx)) {
+            thread(isDaemon = true) { ShellLink.revive(ctx, askUser = true) }
+        }
+        return android.os.Bundle().apply { putBoolean("allowed", ShellLink.adbAllowed(ctx)) }
     }
 
     override fun getType(uri: Uri): String? = null
