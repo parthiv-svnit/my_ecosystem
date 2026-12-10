@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
@@ -46,11 +47,22 @@ class AndroidBridge {
   static Future<void> requestBatteryUnrestricted() => _call('requestBatteryUnrestricted');
   static Future<void> requestScreenCapture() => _call('requestScreenCapture');
   static Future<void> stopScreenCapture() => _call('stopScreenCapture');
-  static Future<List<String>> takeSharedFiles() async => ((await _call<List>('takeSharedFiles')) ?? []).cast<String>();
+  /// What another app shared to Ecosystem (taken once): `paths`, or else `text`.
+  static Future<(List<String>, String?)> takeShared() async {
+    final m = (await _call<Map>('takeShared')) ?? const {};
+    return (((m['paths'] as List?) ?? const []).cast<String>(), m['text'] as String?);
+  }
   static Future<void> openFile(String path) => _call('openFile', {'path': path});
   static Future<void> openFolder(String path) => _call('openFolder', {'path': path});
   static Future<void> keepScreenOn(bool on) => _call('keepScreenOn', on);
+
+  /// While this phone shows another device: Wi-Fi without power-save naps (they hold
+  /// single packets back 50-300 ms, and the picture with them).
+  static Future<void> viewing(bool on) => _call('viewing', on);
   static Future<void> multicastLock(bool on) => _call('multicastLock', on);
+
+  /// While QuickDrop shares: Wi-Fi without power-save naps, with the screen off too.
+  static Future<void> quickDropWifi(bool on) => _call('quickDropWifi', on);
   static Future<void> notify(String title, String text) => _call('notify', {'title': title, 'text': text});
 
   /// Mirrors "let paired devices control this phone" to the native side (the
@@ -59,4 +71,72 @@ class AndroidBridge {
 
   /// Stops the direct-access helper until a PC starts it again.
   static Future<void> directStop() => _call('directStop');
+
+  /// Keeps the phone awake enough for paired devices to reach it with the screen off.
+  static Future<void> setStayAwake(bool on) => _call('setStayAwake', on);
+
+  /// A transfer runs (keeps the processor awake with the screen off until told otherwise,
+  /// at most 10 minutes per call).
+  static Future<void> transferring(bool on) => _call('transferring', on);
+
+  /// Keep direct access after unplugging (the PC reads this before turning on adb over TCP).
+  static Future<void> setKeepDirect(bool on) => _call('setKeepUnplugged', on);
+
+  /// Asks the phone to let this app restart direct access (Android shows its
+  /// "Allow USB debugging?" prompt for the app's own key).
+  static Future<void> allowDirectRestart() => _call('allowDirectRestart');
+
+  /// "Find this phone": paired devices may locate it and use its camera / microphone.
+  static Future<void> setFindEnabled(bool on) => _call('setFindEnabled', on);
+
+  /// Every time a paired device found this phone, oldest first: `t` (ms), `peer`, `what`.
+  static Future<List<Map<String, dynamic>>> findLog() async {
+    final s = await _call<String>('findLog');
+    if (s == null) return const [];
+    try {
+      return (jsonDecode(s) as List).map((e) => (e as Map).cast<String, dynamic>()).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<void> clearFindLog() => _call('clearFindLog');
+
+  /// This phone as the trackpad of its desktop (DeX) that a PC shows: null once connected,
+  /// or why not (`no_direct`: the direct-access helper isn't running).
+  static Future<String?> dexPadOpen() => _call<String>('dexPadOpen');
+  static Future<void> dexPadSend(String line) => _call('dexPadSend', line);
+  static Future<void> dexPadClose() => _call('dexPadClose');
+
+  /// Ends what paired devices are doing to find this phone right now (it stays findable).
+  static Future<void> findStop() => _call('findStop');
+
+  /// Asks for runtime permissions: location, background_location, camera, microphone,
+  /// notifications. False when there was nothing to ask (all granted, or no activity).
+  static Future<bool> requestPermissions(List<String> names) async =>
+      await _call<bool>('requestPermissions', names) ?? false;
+
+  static Future<void> openAppSettings() => _call('openAppSettings');
+
+  /// Opens a map link (https or geo:) in the maps app or the browser; false if nothing could.
+  static Future<bool> openUrl(String url) async => await _call<bool>('openUrl', url) ?? false;
+
+  static const _audio = MethodChannel('ecosystem/audio');
+
+  /// Plays a device's sound: its audio channel through the node's proxy (events: `audio`).
+  static Future<void> listenStart(String id, int port, String hello) async {
+    try {
+      await _audio.invokeMethod('start', {'id': id, 'host': '127.0.0.1', 'port': port, 'hello': hello});
+    } on MissingPluginException {
+      // tests / other platforms
+    }
+  }
+
+  static Future<void> listenStop(String id) async {
+    try {
+      await _audio.invokeMethod('stop', {'id': id});
+    } on MissingPluginException {
+      // tests / other platforms
+    }
+  }
 }

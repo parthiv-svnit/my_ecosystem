@@ -36,9 +36,13 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
     private var activity: Activity? = null
     private var native: MethodChannel? = null
     private var h264: MethodChannel? = null
+    private var audio: MethodChannel? = null
+    private val listeners = mutableMapOf<String, AudioReceiver>()
     private var receiver: H264Receiver? = null
     private var h264Events: EventChannel.EventSink? = null
     private var multicast: WifiManager.MulticastLock? = null
+    private var viewingWifi: WifiManager.WifiLock? = null // while this phone shows another device
+    private var quickDropWifi: WifiManager.WifiLock? = null // while QuickDrop shares files
     private val main = Handler(Looper.getMainLooper())
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -59,6 +63,11 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
 
         native = MethodChannel(messenger, "ecosystem/native").apply {
             setMethodCallHandler { call, result ->
+                if (call.method == "dexPadOpen") {
+                    // answered once the helper did (off the main thread: it's a socket)
+                    DexPad.open(context) { why -> mainHandler.post { result.success(why) } }
+                    return@setMethodCallHandler
+                }
                 try {
                     result.success(handleNative(call.method, call.arguments))
                 } catch (e: Exception) {
@@ -92,13 +101,39 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
                 }
             }
         }
+        audio = MethodChannel(messenger, "ecosystem/audio").apply {
+            setMethodCallHandler { call, result ->
+                val id = call.argument<String>("id") ?: ""
+                when (call.method) {
+                    "start" -> {
+                        val host = call.argument<String>("host")
+                        val port = call.argument<Int>("port")
+                        val hello = call.argument<String>("hello")
+                        if (host == null || port == null || hello == null) {
+                            result.error("args", "host, port and hello are required", null)
+                        } else {
+                            listeners.remove(id)?.stop()
+                            val r = AudioReceiver(id, host, port, hello) { ev -> emit(ev) }
+                            listeners[id] = r
+                            r.start()
+                            result.success(null)
+                        }
+                    }
+                    "stop" -> { listeners.remove(id)?.stop(); result.success(null) }
+                    else -> result.notImplemented()
+                }
+            }
+        }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         receiver?.stop()
         receiver = null
+        for (l in listeners.values) l.stop()
+        listeners.clear()
         native?.setMethodCallHandler(null)
         h264?.setMethodCallHandler(null)
+        audio?.setMethodCallHandler(null)
         if (instance == this) instance = null
     }
 
@@ -154,24 +189,79 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
                 return mapOf("port" to port, "token" to ScreenHost.token)
             }
             "hostStatus" -> {
-                val direct = ShellLink.status()
+                val direct = ShellLink.status(context)
+                val find = FindHost.can(context)
                 return mapOf(
                     "accessibility" to accessibilityOn(),
                     "projection" to Projection.active,
                     "allFiles" to allFiles(),
                     "direct" to (direct != null),
+                    "directState" to ShellLink.reportedState(context, direct),
+                    "keepUnplugged" to ShellLink.keepUnplugged(context),
+                    "adbAllowed" to ShellLink.adbAllowed(context),
+                    "adbTcp" to ShellLink.adbTcp,
+                    "reachableNow" to (NodeService.instance?.reachable ?: false),
                     "directInput" to (direct?.optBoolean("inject") ?: false),
                     "directDark" to (direct?.optBoolean("panel") ?: false),
+                    "directAudio" to (direct?.optBoolean("audio") ?: false),
                     "autoConsent" to Projection.autoConsent(context),
                     "overlay" to Overlay.canUse(context),
                     "battery" to context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName),
+                    "stayAwake" to NodeService.stayAwake(context),
+                    "recordAudio" to (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED),
+                    "sdk" to Build.VERSION.SDK_INT,
+                    "maker" to Build.MANUFACTURER.lowercase(),
+                    "find" to find.keys().asSequence().associateWith { find.get(it) },
                     // shown on paired devices' cards for this phone
                     "batteryLevel" to batteryLevel(),
                     "charging" to charging(),
                 )
             }
+            "setStayAwake" -> NodeService.setStayAwake(context, args == true)
+            "transferring" -> NodeService.instance?.transferring(args == true)
+            "setFindEnabled" -> FindHost.setEnabled(context, args == true)
+            "dexPadSend" -> DexPad.send(args as String)
+            "dexPadClose" -> DexPad.close()
+            "findLog" -> return FindHost.log(context)
+            "clearFindLog" -> FindHost.clearLog(context)
+            "findStop" -> FindHost.stopAll()
+            "openUrl" -> {
+                // a map link: the maps app, else the browser
+                val url = args as? String ?: return false
+                if (!url.startsWith("https://") && !url.startsWith("geo:")) return false
+                return try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            "requestPermissions" -> {
+                val names = (args as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+                val wanted = names.flatMap { n ->
+                    when (n) {
+                        "location" -> listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        "background_location" -> if (Build.VERSION.SDK_INT >= 29) listOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION) else emptyList()
+                        "camera" -> listOf(Manifest.permission.CAMERA)
+                        "microphone" -> listOf(Manifest.permission.RECORD_AUDIO)
+                        "notifications" -> if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.POST_NOTIFICATIONS) else emptyList()
+                        else -> emptyList()
+                    }
+                }.filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                val a = activity
+                if (wanted.isEmpty() || a == null) return false
+                a.requestPermissions(wanted.toTypedArray(), 13)
+                return true
+            }
+            "openAppSettings" -> startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
+            )
             "setAllowControl" -> ShellLink.setAllowControl(context, args == true)
             "directStop" -> kotlin.concurrent.thread { ShellLink.quit(context) }
+            "setKeepUnplugged" -> ShellLink.setKeepUnplugged(context, args == true)
+            // the phone asks "Allow USB debugging?" for this app's key: allowed, direct access
+            // survives unplugging (the app starts the helper again itself)
+            "allowDirectRestart" -> kotlin.concurrent.thread { ShellLink.revive(context, askUser = true) }
             "openAccessibilitySettings" -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             "allFilesAccess" -> return allFiles()
             "requestAllFilesAccess" -> {
@@ -205,11 +295,7 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
             "stopScreenCapture" -> {
                 context.startService(Intent(context, NodeService::class.java).setAction(NodeService.ACTION_STOP_CAPTURE))
             }
-            "takeSharedFiles" -> {
-                val p = Shared.pending
-                Shared.pending = emptyList()
-                return p
-            }
+            "takeShared" -> return Shared.take()
             "openFile" -> openFile((args as Map<*, *>)["path"] as String, folder = false)
             "openFolder" -> openFile((args as Map<*, *>)["path"] as String, folder = true)
             "keepScreenOn" -> {
@@ -217,6 +303,27 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
                 activity?.window?.let { w ->
                     if (on) w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     else w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+            "viewing" -> {
+                try { viewingWifi?.release() } catch (_: Exception) {}
+                viewingWifi = if (args == true) SessionLocks.lowLatencyWifi(context, "ecosystem:viewing") else null
+            }
+            "quickDropWifi" -> {
+                // Wi-Fi without power-save naps while QuickDrop shares, screen off too: a
+                // connection that naps and drops can come back on another address
+                try { quickDropWifi?.release() } catch (_: Exception) {}
+                quickDropWifi = null
+                if (args == true) {
+                    try {
+                        val wm = context.applicationContext.getSystemService(WifiManager::class.java)
+                        @Suppress("DEPRECATION")
+                        quickDropWifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ecosystem:quickdrop").apply {
+                            setReferenceCounted(false)
+                            acquire()
+                        }
+                    } catch (_: Exception) {
+                    }
                 }
             }
             "multicastLock" -> {
@@ -250,7 +357,45 @@ class EcosystemPlugin : FlutterPlugin, ActivityAware {
         return null
     }
 
+    /**
+     * A folder in the phone's own file manager. A plain "view this folder" goes to any app
+     * claiming folders (an archiver such as ZArchiver, often), so this asks for one by name:
+     * Samsung's My Files, else Android's Files (DocumentsUI), each opened at the folder.
+     */
+    private fun openInFileManager(path: String): Boolean {
+        val newTask = Intent.FLAG_ACTIVITY_NEW_TASK
+        try {
+            startActivity(
+                Intent("samsung.myfiles.intent.action.LAUNCH_MY_FILES")
+                    .setPackage("com.sec.android.app.myfiles")
+                    .putExtra("samsung.myfiles.intent.extra.START_PATH", path)
+                    .addFlags(newTask)
+            )
+            return true
+        } catch (_: Exception) {
+            // not a Samsung phone (or My Files can't): Android's Files
+        }
+        val m = Regex("^(?:/storage/(emulated/0|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})|/sdcard)(/.*)?$").find(path)
+            ?: return false
+        val volume = m.groupValues[1].let { if (it.isEmpty() || it.startsWith("emulated")) "primary" else it }
+        val doc = android.provider.DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents", "$volume:${m.groupValues[2].trimStart('/')}"
+        )
+        val view = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(doc, android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
+            .addFlags(newTask or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        for (pkg in listOf("com.google.android.documentsui", "com.android.documentsui")) {
+            try {
+                startActivity(Intent(view).setPackage(pkg))
+                return true
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
     private fun openFile(path: String, folder: Boolean) {
+        if (folder && openInFileManager(path)) return
         val f = File(path)
         val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", f)
         val intent = Intent(Intent.ACTION_VIEW).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
