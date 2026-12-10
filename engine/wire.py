@@ -1,6 +1,6 @@
 """Framing helpers shared by the host channels and the viewer.
 
-Framed channels (video, cursor) carry packets:
+Framed channels (video, cursor, audio) carry packets:
     [type: u8][length: u32 big-endian][payload]
 Text channels (control) carry '\\n'-terminated UTF-8 lines.
 """
@@ -19,6 +19,7 @@ class PacketType:
     H264 = 4            # one H.264 access unit, Annex-B
     CURSOR_CACHED = 5   # u32 id: switch to a shape the client already has
     CURSOR_HIDDEN = 6   # empty: the OS cursor is hidden
+    OPUS = 7            # one Opus packet (20 ms of sound, 48 kHz)
 
 
 def send_packet(sock: socket.socket, ptype: int, payload: bytes = b"") -> None:

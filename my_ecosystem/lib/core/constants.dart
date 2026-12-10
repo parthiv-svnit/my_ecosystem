@@ -30,10 +30,17 @@ class Ch {
   static const files = 'files';
   static const xfer = 'xfer';
 
-  static const screen = {control, video, cursor};
+  /// The device's sound (`source: output`), or a lost phone's microphone (`source: mic`).
+  static const audio = 'audio';
+
+  /// Finding a lost phone: its location and how it is doing (camera: [video] with `source: camera`).
+  static const find = 'find';
+
+  /// Served by the device's screen engine (the PC engine / the phone's screen host).
+  static const screen = {control, video, cursor, audio, find};
 }
 
-/// Framed-packet types (video + cursor channels).
+/// Framed-packet types (video, cursor and audio channels).
 class PacketType {
   static const config = 0;
   static const jpeg = 1;
@@ -42,6 +49,9 @@ class PacketType {
   static const h264 = 4;
   static const cursorCached = 5;
   static const cursorHidden = 6;
+
+  /// One Opus packet: 20 ms of sound at 48 kHz.
+  static const opus = 7;
 }
 
 /// How to reach a device.
