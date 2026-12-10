@@ -30,6 +30,9 @@ class ChannelError implements Exception {
   ChannelError(this.reply);
   final String reply;
 
+  /// Trying again by itself won't help (or isn't wanted): stop retrying.
+  bool get permanent => const ['unpaired', 'bad_auth', 'stopped_by_owner'].any(reply.contains);
+
   String get friendly {
     final parts = reply.split(' ');
     final code = parts.length > 1 ? parts[1] : reply;
@@ -40,6 +43,13 @@ class ChannelError implements Exception {
       'no_engine' => 'Screen sharing isn’t running on that device.',
       'control_disabled' => 'Remote control is turned off on that device.',
       'bad_token' => 'Internal error (proxy token).',
+      'unknown_channel' || 'unsupported_channel' => 'That device needs the latest Ecosystem for this. Update it there.',
+      'find_disabled' => 'Find this phone is turned off on that phone (it can only be turned on there).',
+      'camera_unavailable' => 'That phone’s camera couldn’t be opened.',
+      'busy' => 'That device is busy. Try again in a moment.',
+      'stopped_by_owner' => 'Sharing was stopped on that device. Connect again when you need it.',
+      'dex_needs_direct' =>
+        'The desktop needs direct access on that phone: plug it into this PC once, with USB debugging on.',
       _ => reply,
     };
   }
@@ -56,6 +66,15 @@ class ViewerChannel {
   final Stream<Uint8List> stream;
 
   static Future<ViewerChannel> open(ProxyTarget t, String ch, [Map<String, dynamic> extra = const {}]) async {
+    final (c, info) = await _handshake(t, ch, extra);
+    return ViewerChannel._(c, info, c.takeRest());
+  }
+
+  /// Like [open], for a request/reply protocol read with the connection's own reader.
+  static Future<Conn> openConn(ProxyTarget t, String ch, [Map<String, dynamic> extra = const {}]) async =>
+      (await _handshake(t, ch, extra)).$1;
+
+  static Future<(Conn, Map<String, dynamic>)> _handshake(ProxyTarget t, String ch, Map<String, dynamic> extra) async {
     final s = await Socket.connect(InternetAddress.loopbackIPv4, t.port, timeout: const Duration(seconds: 5));
     tuneSocket(s);
     final c = Conn(s);
@@ -71,8 +90,7 @@ class ViewerChannel {
       c.destroy();
       throw ChannelError(line);
     }
-    final info = line.length > 3 ? decodeJsonObject(line.substring(3)) : <String, dynamic>{};
-    return ViewerChannel._(c, info, c.takeRest());
+    return (c, line.length > 3 ? decodeJsonObject(line.substring(3)) : <String, dynamic>{});
   }
 
   void send(String line) {

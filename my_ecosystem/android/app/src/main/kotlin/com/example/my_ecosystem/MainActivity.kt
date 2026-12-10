@@ -47,6 +47,14 @@ class MainActivity : FlutterActivity() {
         // The engine may have been started by the background service before this
         // activity existed; make sure Flutter knows it is visible and draws again.
         flutterEngine?.lifecycleChannel?.appIsResumed()
+        // In front, Android lets the service take the types "Find this phone" needs later.
+        NodeService.instance?.refreshTypes()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        NodeService.instance?.refreshTypes()
+        EcosystemPlugin.emit(mapOf("event" to "permissions"))
     }
 
     override fun onPause() {

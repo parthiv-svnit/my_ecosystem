@@ -13,13 +13,26 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlin.concurrent.thread
 
-/** Files shared *to* Ecosystem from other apps (share sheet), and notifications. */
+/** Files and text shared *to* Ecosystem from other apps (share sheet), and notifications. */
 object Shared {
     @Volatile
     var pending: List<String> = emptyList()
 
+    /** A link or text shared from another app (a browser's or a chat's Share). */
+    @Volatile
+    var pendingText: String? = null
+
+    /** Hands what was shared to the app once: the files, or else the text. */
+    fun take(): Map<String, Any?> {
+        val r = mapOf("paths" to pending, "text" to pendingText)
+        pending = emptyList()
+        pendingText = null
+        return r
+    }
+
     const val CH_SERVICE = "ecosystem_service"
     const val CH_ALERTS = "ecosystem_alerts"
+    const val CH_FIND = "ecosystem_find"
 
     fun channels(context: Context) {
         if (Build.VERSION.SDK_INT < 26) return
@@ -35,6 +48,12 @@ object Shared {
                 description = "Received files, screen sharing requests"
             },
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_FIND, "Find this phone", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Shown while a paired device locates this phone or uses its camera or microphone"
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            },
+        )
     }
 
     fun handleIntent(activity: Activity, intent: Intent?) {
@@ -45,13 +64,23 @@ object Shared {
             Intent.ACTION_SEND_MULTIPLE -> uriListExtra(intent)?.let { uris.addAll(it) }
             else -> return
         }
-        if (uris.isEmpty()) return
         intent.action = null // handle once
+        if (uris.isEmpty()) {
+            // No file: a link or some text. It goes to the other device's clipboard.
+            val text = (intent.getCharSequenceExtra(Intent.EXTRA_TEXT) ?: intent.getStringExtra(Intent.EXTRA_SUBJECT))
+                ?.toString()?.trim()
+            if (text.isNullOrEmpty()) return
+            pendingText = text
+            pending = emptyList()
+            EcosystemPlugin.emit(mapOf("event" to "shared"))
+            return
+        }
         val ctx = activity.applicationContext
         thread(name = "ecosystem-share") {
             val paths = uris.mapNotNull { resolve(ctx, it) }
             pending = paths
-            EcosystemPlugin.emit(mapOf("event" to "shared_files", "paths" to paths))
+            pendingText = null
+            EcosystemPlugin.emit(mapOf("event" to "shared"))
         }
     }
 
