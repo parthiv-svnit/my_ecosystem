@@ -30,3 +30,7 @@ my_ecosystem/android/local.properties
 # Local tools / generated analysis
 tools/
 graphify-out/
+
+# Local settings
+.claude/
+/local.properties
