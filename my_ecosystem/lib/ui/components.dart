@@ -151,6 +151,24 @@ class IconTile extends StatelessWidget {
       );
 }
 
+/// A page's list, as wide as the page so the mouse wheel scrolls it from anywhere (its side
+/// margins too), with its content centred and at most [maxWidth] wide, [padding] included.
+class CenteredListView extends StatelessWidget {
+  const CenteredListView({super.key, required this.maxWidth, required this.padding, required this.children});
+  final double maxWidth;
+  final EdgeInsets padding;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, c) {
+        final side = c.maxWidth.isFinite ? math.max(0.0, (c.maxWidth - maxWidth) / 2) : 0.0;
+        return ListView(
+          padding: padding.copyWith(left: padding.left + side, right: padding.right + side),
+          children: children,
+        );
+      });
+}
+
 /// Page title (and what it's about) with the page's actions on the right.
 class PageHeader extends StatelessWidget {
   const PageHeader({super.key, required this.title, this.subtitle, this.actions = const [], this.bottom});
@@ -359,12 +377,16 @@ class SettingsSwitch extends StatelessWidget {
     this.icon,
     required this.value,
     required this.onChanged,
+    this.below,
   });
   final String title;
   final String? subtitle;
   final IconData? icon;
   final bool value;
   final ValueChanged<bool>? onChanged;
+
+  /// Under the text: e.g. the one step still missing for the setting to work.
+  final Widget? below;
 
   @override
   Widget build(BuildContext context) => SettingsTile(
@@ -373,6 +395,7 @@ class SettingsSwitch extends StatelessWidget {
         icon: icon,
         onTap: onChanged == null ? null : () => onChanged!(!value),
         trailing: Switch(value: value, onChanged: onChanged),
+        below: below,
       );
 }
 

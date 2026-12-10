@@ -56,90 +56,85 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
         final pad = phone ? Space.lg : Space.xxl;
         return Scaffold(
           appBar: AppBar(title: const Text('Pair a device')),
-          body: Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 780),
-              child: ListView(
-                padding: EdgeInsets.fromLTRB(pad, Space.sm, pad, 48),
-                children: [
-                  Text('Pair once, then your devices find each other: Local (same Wi-Fi), Wired (USB) and Remote (internet).',
-                      style: t.bodyMedium?.copyWith(color: AppColors.textMuted)),
-                  const SizedBox(height: Space.xl),
-                  const _Steps(),
-                  const SizedBox(height: Space.xl),
-                  SectionLabel(
-                    'Devices nearby',
-                    trailing: const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-                  ),
-                  if (nearby.isEmpty)
-                    const AppCard(
-                      child: EmptyState(
-                        icon: Icons.radar,
-                        tone: Tone.accent,
-                        title: 'Looking for devices…',
-                        message: 'Open Ecosystem on the other device and keep both on the same Wi-Fi or hotspot — '
-                            'or connect the phone to this PC by USB.',
-                      ),
-                    )
-                  else
-                    SettingsGroup(children: [for (final n in nearby) NearbyTile(n: n)]),
-                  const SizedBox(height: Space.xl),
-                  const SectionLabel('Or pair by IP address'),
-                  AppCard(
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text('The other device’s address is shown in its Settings.', style: t.bodySmall),
-                      const SizedBox(height: Space.md),
-                      Row(children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _ip,
-                            keyboardType: TextInputType.url,
-                            decoration: const InputDecoration(
-                              hintText: '192.168.1.20',
-                              prefixIcon: Icon(Icons.lan_outlined, size: 20),
-                            ),
-                            onSubmitted: (_) => _manual(),
-                          ),
-                        ),
-                        const SizedBox(width: Space.md),
-                        FilledButton(onPressed: _manual, child: const Text('Pair')),
-                      ]),
-                      if (_mine.isNotEmpty) ...[
-                        const SizedBox(height: Space.lg),
-                        const Divider(height: 1),
-                        const SizedBox(height: Space.md),
-                        Row(children: [
-                          const Icon(Icons.info_outline_rounded, size: 16, color: AppColors.textFaint),
-                          const SizedBox(width: Space.sm),
-                          Expanded(
-                            child: Text.rich(
-                              TextSpan(children: [
-                                const TextSpan(text: 'Pairing from the other device instead? Type this one’s address: '),
-                                TextSpan(
-                                  text: _mine.join(', '),
-                                  style: const TextStyle(color: AppColors.text, fontWeight: FontWeight.w600, fontFeatures: tabular),
-                                ),
-                              ]),
-                              style: t.bodySmall,
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: 'Copy',
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(Icons.copy_rounded, size: 16),
-                            onPressed: () {
-                              Clipboard.setData(ClipboardData(text: _mine.first));
-                              showToast(context, 'Copied ${_mine.first}');
-                            },
-                          ),
-                        ]),
-                      ],
-                    ]),
-                  ),
-                ],
+          body: CenteredListView(
+            maxWidth: 780,
+            padding: EdgeInsets.fromLTRB(pad, Space.sm, pad, 48),
+            children: [
+              Text('Pair once, then your devices find each other: Local (same Wi-Fi), Wired (USB) and Remote (internet).',
+                  style: t.bodyMedium?.copyWith(color: AppColors.textMuted)),
+              const SizedBox(height: Space.xl),
+              const _Steps(),
+              const SizedBox(height: Space.xl),
+              SectionLabel(
+                'Devices nearby',
+                trailing: const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
               ),
-            ),
+              if (nearby.isEmpty)
+                const AppCard(
+                  child: EmptyState(
+                    icon: Icons.radar,
+                    tone: Tone.accent,
+                    title: 'Looking for devices…',
+                    message: 'Open Ecosystem on the other device and keep both on the same Wi-Fi or hotspot — '
+                        'or connect the phone to this PC by USB.',
+                  ),
+                )
+              else
+                SettingsGroup(children: [for (final n in nearby) NearbyTile(n: n)]),
+              const SizedBox(height: Space.xl),
+              const SectionLabel('Or pair by IP address'),
+              AppCard(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('The other device’s address is shown in its Settings.', style: t.bodySmall),
+                  const SizedBox(height: Space.md),
+                  Row(children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _ip,
+                        keyboardType: TextInputType.url,
+                        decoration: const InputDecoration(
+                          hintText: '192.168.1.20',
+                          prefixIcon: Icon(Icons.lan_outlined, size: 20),
+                        ),
+                        onSubmitted: (_) => _manual(),
+                      ),
+                    ),
+                    const SizedBox(width: Space.md),
+                    FilledButton(onPressed: _manual, child: const Text('Pair')),
+                  ]),
+                  if (_mine.isNotEmpty) ...[
+                    const SizedBox(height: Space.lg),
+                    const Divider(height: 1),
+                    const SizedBox(height: Space.md),
+                    Row(children: [
+                      const Icon(Icons.info_outline_rounded, size: 16, color: AppColors.textFaint),
+                      const SizedBox(width: Space.sm),
+                      Expanded(
+                        child: Text.rich(
+                          TextSpan(children: [
+                            const TextSpan(text: 'Pairing from the other device instead? Type this one’s address: '),
+                            TextSpan(
+                              text: _mine.join(', '),
+                              style: const TextStyle(color: AppColors.text, fontWeight: FontWeight.w600, fontFeatures: tabular),
+                            ),
+                          ]),
+                          style: t.bodySmall,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Copy',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.copy_rounded, size: 16),
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: _mine.first));
+                          showToast(context, 'Copied ${_mine.first}');
+                        },
+                      ),
+                    ]),
+                  ],
+                ]),
+              ),
+            ],
           ),
         );
       },

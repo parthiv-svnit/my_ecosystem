@@ -4,21 +4,29 @@ import 'dart:math' as math;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_state.dart';
 import '../core/constants.dart';
+import '../core/discovery.dart';
 import '../platform/android_bridge.dart';
 import 'components.dart';
 import 'device_actions.dart';
 import 'files_screen.dart';
+import 'find_screen.dart';
 import 'pairing.dart';
+import 'quickdrop_screen.dart';
 import 'settings_screen.dart';
 import 'theme.dart';
 import 'transfers_screen.dart';
 import 'viewer/desktop_viewer.dart';
+import 'viewer/dex_pad_screen.dart';
+import 'webcam_screen.dart';
 import 'viewer/remote_screen.dart';
+import 'viewer/sound.dart';
+import 'viewer/trackpad_screen.dart';
 import 'widgets.dart';
 
 /// The app's frame: a sidebar on wide windows, a bottom bar on phones.
@@ -202,19 +210,74 @@ class _NavItem extends StatelessWidget {
   }
 }
 
-/// This device at a glance: its name and what others may do with it.
-class _ThisDeviceCard extends StatelessWidget {
+/// This device at a glance: its name, how it connects on the chosen connection,
+/// and what others may do with it.
+class _ThisDeviceCard extends StatefulWidget {
   const _ThisDeviceCard();
+
+  @override
+  State<_ThisDeviceCard> createState() => _ThisDeviceCardState();
+}
+
+class _ThisDeviceCardState extends State<_ThisDeviceCard> {
+  String? _address;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _lookUp();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _lookUp());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _lookUp() async {
+    final a = await preferredLanAddress();
+    if (mounted && a != _address) setState(() => _address = a);
+  }
 
   @override
   Widget build(BuildContext context) =>
       ListenableBuilder(listenable: AppState.instance, builder: (context, _) => _card(context));
 
+  /// The chosen connection, as this device stands on it.
+  (Tone, String) _route(AppState app) {
+    final route = app.selectedRoute;
+    switch (route) {
+      case NetRoute.wireless:
+        return _address == null ? (Tone.warning, 'Local · no network') : (Tone.success, 'Local · $_address');
+      case NetRoute.wired:
+        if (app.platform == 'android') {
+          final pc = app.peers.where((p) => app.isWired(p.id)).firstOrNull;
+          if (pc != null) return (Tone.success, 'Wired · plugged into ${pc.name}');
+          return app.nearby.any((n) => n['usb'] == true)
+              ? (Tone.warning, 'Wired · plugged in, not paired')
+              : (Tone.neutral, 'Wired · not plugged into a PC');
+        }
+        if (app.state['adb'] != true) return (Tone.warning, 'Wired · adb not found');
+        final n = ((app.state['usbSerials'] as Map?) ?? const {}).length;
+        return n == 0
+            ? (Tone.neutral, 'Wired · no phone plugged in')
+            : (Tone.success, 'Wired · $n phone${n == 1 ? '' : 's'} plugged in');
+      case NetRoute.remote:
+        if (!app.ui.remote.enabled) return (Tone.neutral, 'Remote · off in Settings');
+        return switch (app.remote?.status) {
+          'online' => (Tone.success, 'Remote · online'),
+          _ => (Tone.warning, 'Remote · connecting…'),
+        };
+    }
+  }
+
   Widget _card(BuildContext context) {
     final app = AppState.instance;
     final t = Theme.of(context).textTheme;
     final ns = app.nodeSettings;
-    final remote = !app.ui.remote.enabled ? 'off' : (app.remote?.status ?? 'starting');
+    final (routeTone, routeText) = _route(app);
     Widget line(Tone tone, String text) => Padding(
           padding: const EdgeInsets.only(top: 6),
           child: Row(children: [
@@ -238,10 +301,7 @@ class _ThisDeviceCard extends StatelessWidget {
           const SizedBox(width: Space.sm),
           Expanded(child: Text(app.myName, style: t.titleSmall, maxLines: 1, overflow: TextOverflow.ellipsis)),
         ]),
-        line(
-          switch (remote) { 'online' => Tone.success, 'off' => Tone.neutral, _ => Tone.warning },
-          switch (remote) { 'online' => 'Remote on: online', 'off' => 'Remote off', _ => 'Remote: connecting…' },
-        ),
+        line(routeTone, routeText),
         line(ns['allowControl'] == true ? Tone.success : Tone.neutral,
             ns['allowControl'] == true ? 'Others can control it' : 'Control off'),
         line(ns['allowBrowse'] == true ? Tone.success : Tone.neutral,
@@ -261,12 +321,83 @@ class DevicesScreen extends StatefulWidget {
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
 
-class _DevicesScreenState extends State<DevicesScreen> {
+class _DevicesScreenState extends State<DevicesScreen> with SingleTickerProviderStateMixin {
   AppState get app => AppState.instance;
+
+  // Swiping the device list sideways moves to the route beside the chosen one, as with tabs:
+  // the devices follow the finger, and a long or quick enough swipe switches. Touch only, so
+  // a touchpad or mouse on the PC never switches by accident.
+  static const _routes = [NetRoute.wireless, NetRoute.wired, NetRoute.remote];
+  final _swipe = ValueNotifier<double>(0); // how far the devices are moved sideways
+  late final AnimationController _settle;
+  double _dragged = 0, _from = 0, _to = 0;
+  bool _switching = false;
+
+  @override
+  void dispose() {
+    _settle.dispose();
+    _swipe.dispose();
+    super.dispose();
+  }
+
+  /// The route [dir] steps along the picker from the chosen one (1: to its right), if any.
+  NetRoute? _routeBeside(int dir) {
+    final i = _routes.indexOf(app.selectedRoute) + dir;
+    return i >= 0 && i < _routes.length ? _routes[i] : null;
+  }
+
+  void _swipeStart(DragStartDetails _) {
+    if (_switching) return;
+    _settle.stop(); // the finger takes over from a list sliding back
+    _dragged = _swipe.value * 2;
+  }
+
+  void _swipeMove(DragUpdateDetails d) {
+    if (_switching) return;
+    _dragged += d.delta.dx;
+    final width = MediaQuery.sizeOf(context).width;
+    final follow = _routeBeside(_dragged < 0 ? 1 : -1) != null ? 0.5 : 0.15; // nothing there: it barely gives
+    _swipe.value = (_dragged * follow).clamp(-width / 2, width / 2);
+  }
+
+  Future<void> _swipeEnd(DragEndDetails d) async {
+    if (_switching) return;
+    final width = MediaQuery.sizeOf(context).width;
+    final v = d.primaryVelocity ?? 0;
+    final fling = v.abs() > 350;
+    final dir = (fling ? v : _dragged) < 0 ? 1 : -1;
+    final to = fling || _dragged.abs() > width * 0.22 ? _routeBeside(dir) : null;
+    _dragged = 0;
+    if (to == null) return _slide(0, 180);
+    _switching = true;
+    unawaited(HapticFeedback.selectionClick());
+    await _slide(-dir * width * 0.4, 110); // out, the way it was swiped
+    if (!mounted) return;
+    _chooseRoute(to);
+    _swipe.value = dir * width * 0.4; // and the new route's devices come in from the other side
+    await _slide(0, 200);
+    _switching = false;
+  }
+
+  void _swipeCancel() {
+    if (_switching) return;
+    _dragged = 0;
+    if (_swipe.value != 0) unawaited(_slide(0, 180));
+  }
+
+  Future<void> _slide(double to, int ms) {
+    _from = _swipe.value;
+    _to = to;
+    _settle.duration = Duration(milliseconds: ms);
+    return _settle.forward(from: 0).orCancel.catchError((Object _) {});
+  }
+
+  void _settleTick() => _swipe.value = _from + (_to - _from) * Curves.easeOutCubic.transform(_settle.value);
 
   @override
   void initState() {
     super.initState();
+    _settle = AnimationController(vsync: this)..addListener(_settleTick);
     // after this frame: refresh() tells its listeners at once, and they are being built now
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) app.refresh();
@@ -340,6 +471,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.refresh),
             ),
+            IconButton(
+              tooltip: 'QuickDrop: share with any device on this network by QR code',
+              onPressed: () => openQuickDrop(context),
+              icon: const Icon(Icons.qr_code_2_rounded),
+            ),
             // Windows has the drop zone (with Browse...) for this
             if (!Plat.windows)
               IconButton(tooltip: 'Send files', onPressed: _pick, icon: const Icon(Icons.upload_file_outlined)),
@@ -356,7 +492,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
         );
         final list = RefreshIndicator(
           onRefresh: app.refresh,
-          child: ListView(
+          child: CenteredListView(
+            maxWidth: 1240,
             padding: EdgeInsets.fromLTRB(pad, phone ? Space.md : 28, pad, sel > 0 ? 110 : 40),
             children: [
               header,
@@ -367,71 +504,81 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 _DropZone(targets: _targets.map((p) => p.name).toList(), selected: sel > 0, onFiles: _sendTo, onPick: _pick),
               ],
               const SizedBox(height: Space.xl),
-              SectionLabel(
-                'My devices · ${peers.length}',
-                trailing: peers.length > 1
-                    ? TextButton(
-                        style: TextButton.styleFrom(minimumSize: const Size(0, 28), visualDensity: VisualDensity.compact),
-                        onPressed: () {
-                          if (app.selected.length == peers.length) {
-                            app.selected.clear();
-                          } else {
-                            app.selected.addAll(peers.map((p) => p.id));
-                          }
-                          setState(() {});
-                        },
-                        child: Text(app.selected.length == peers.length ? 'Select none' : 'Select all'),
-                      )
-                    : null,
-              ),
-              if (peers.isEmpty)
-                AppCard(
-                  child: EmptyState(
-                    icon: Icons.devices_other_outlined,
-                    tone: Tone.accent,
-                    title: 'No paired devices yet',
-                    message: 'Install Ecosystem on your phone and PC, put them on the same Wi-Fi (or connect a USB '
-                        'cable) and pair them once. After that they connect from anywhere.',
-                    action: FilledButton.icon(
-                        onPressed: _pair, icon: const Icon(Icons.add_link, size: 18), label: const Text('Pair a device')),
+              ValueListenableBuilder<double>(
+                valueListenable: _swipe,
+                builder: (context, dx, devices) => Transform.translate(
+                  offset: Offset(dx, 0),
+                  child: Opacity(opacity: (1 - dx.abs() / 400).clamp(0.3, 1.0), child: devices),
+                ),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  SectionLabel(
+                    'My devices · ${peers.length}',
+                    trailing: peers.length > 1
+                        ? TextButton(
+                            style: TextButton.styleFrom(minimumSize: const Size(0, 28), visualDensity: VisualDensity.compact),
+                            onPressed: () {
+                              if (app.selected.length == peers.length) {
+                                app.selected.clear();
+                              } else {
+                                app.selected.addAll(peers.map((p) => p.id));
+                              }
+                              setState(() {});
+                            },
+                            child: Text(app.selected.length == peers.length ? 'Select none' : 'Select all'),
+                          )
+                        : null,
                   ),
-                )
-              else
-                LayoutBuilder(builder: (context, c) {
-                  final cols = math.max(1, (c.maxWidth / 340).floor());
-                  final sorted = [...peers]..sort((a, b) {
-                      final ra = app.available(a.id) ? 0 : 1, rb = app.available(b.id) ? 0 : 1;
-                      return ra != rb ? ra - rb : a.name.toLowerCase().compareTo(b.name.toLowerCase());
-                    });
-                  Widget card(PeerView p) => DeviceCard(key: ValueKey(p.id), peer: p);
-                  if (cols == 1) {
-                    return Column(children: [
-                      for (var i = 0; i < sorted.length; i++) ...[
-                        if (i > 0) const SizedBox(height: Space.md),
-                        card(sorted[i]),
-                      ],
-                    ]);
-                  }
-                  // rows of cards of one height, so their buttons line up
-                  return Column(children: [
-                    for (var r = 0; r < sorted.length; r += cols) ...[
-                      if (r > 0) const SizedBox(height: Space.md),
-                      IntrinsicHeight(
-                        child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                          for (var i = r; i < r + cols; i++) ...[
-                            if (i > r) const SizedBox(width: Space.md),
-                            Expanded(child: i < sorted.length ? card(sorted[i]) : const SizedBox()),
-                          ],
-                        ]),
+                  if (peers.isEmpty)
+                    AppCard(
+                      child: EmptyState(
+                        icon: Icons.devices_other_outlined,
+                        tone: Tone.accent,
+                        title: 'No paired devices yet',
+                        message: 'Install Ecosystem on your phone and PC, put them on the same Wi-Fi (or connect a USB '
+                            'cable) and pair them once. After that they connect from anywhere.',
+                        action: FilledButton.icon(
+                            onPressed: _pair, icon: const Icon(Icons.add_link, size: 18), label: const Text('Pair a device')),
                       ),
-                    ],
-                  ]);
-                }),
-              if (app.ui.mode == 'local' && app.nearby.isNotEmpty) ...[
-                const SizedBox(height: Space.xl),
-                const SectionLabel('Nearby · not paired yet'),
-                SettingsGroup(children: [for (final n in app.nearby) NearbyTile(n: n)]),
-              ],
+                    )
+                  else
+                    LayoutBuilder(builder: (context, c) {
+                      final cols = math.max(1, (c.maxWidth / 340).floor());
+                      final sorted = [...peers]..sort((a, b) {
+                          final ra = app.available(a.id) ? 0 : 1, rb = app.available(b.id) ? 0 : 1;
+                          return ra != rb ? ra - rb : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+                        });
+                      final width = (c.maxWidth - (cols - 1) * Space.md) / cols;
+                      Widget card(PeerView p) => DeviceCard(key: ValueKey(p.id), peer: p, width: width);
+                      if (cols == 1) {
+                        return Column(children: [
+                          for (var i = 0; i < sorted.length; i++) ...[
+                            if (i > 0) const SizedBox(height: Space.md),
+                            card(sorted[i]),
+                          ],
+                        ]);
+                      }
+                      // rows of cards of one height, so their buttons line up
+                      return Column(children: [
+                        for (var r = 0; r < sorted.length; r += cols) ...[
+                          if (r > 0) const SizedBox(height: Space.md),
+                          IntrinsicHeight(
+                            child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                              for (var i = r; i < r + cols; i++) ...[
+                                if (i > r) const SizedBox(width: Space.md),
+                                Expanded(child: i < sorted.length ? card(sorted[i]) : const SizedBox()),
+                              ],
+                            ]),
+                          ),
+                        ],
+                      ]);
+                    }),
+                  if (app.ui.mode == 'local' && app.nearby.isNotEmpty) ...[
+                    const SizedBox(height: Space.xl),
+                    const SectionLabel('Nearby · not paired yet'),
+                    SettingsGroup(children: [for (final n in app.nearby) NearbyTile(n: n)]),
+                  ],
+                ]),
+              ),
             ],
           ),
         );
@@ -439,9 +586,13 @@ class _DevicesScreenState extends State<DevicesScreen> {
           bottom: false,
           child: Stack(children: [
             Positioned.fill(
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 1240), child: list),
+              child: GestureDetector(
+                supportedDevices: const {PointerDeviceKind.touch, PointerDeviceKind.stylus},
+                onHorizontalDragStart: _swipeStart,
+                onHorizontalDragUpdate: _swipeMove,
+                onHorizontalDragEnd: _swipeEnd,
+                onHorizontalDragCancel: _swipeCancel,
+                child: list,
               ),
             ),
             if (sel > 0)
@@ -500,22 +651,26 @@ class _RoutePicker extends StatelessWidget {
               item(NetRoute.wired, Icons.usb_rounded),
               item(NetRoute.remote, Icons.public_rounded),
             ],
-            onChanged: (r) {
-              switch (r) {
-                case NetRoute.wireless:
-                  app.chooseMode('local', localKind: 'wireless');
-                case NetRoute.wired:
-                  app.chooseMode('local', localKind: 'wired');
-                case NetRoute.remote:
-                  app.chooseMode('remote');
-              }
-            },
+            onChanged: _chooseRoute,
           ),
           const SizedBox(height: Space.md),
           const _RouteHint(),
         ]);
       },
     );
+  }
+}
+
+/// Shows the devices of [r] and connects through it, as the picker on the Devices page does.
+void _chooseRoute(NetRoute r) {
+  final app = AppState.instance;
+  switch (r) {
+    case NetRoute.wireless:
+      app.chooseMode('local', localKind: 'wireless');
+    case NetRoute.wired:
+      app.chooseMode('local', localKind: 'wired');
+    case NetRoute.remote:
+      app.chooseMode('remote');
   }
 }
 
@@ -552,8 +707,14 @@ class _RouteHint extends StatelessWidget {
       case NetRoute.wired:
         icon = Icons.usb;
         if (Plat.windows) {
-          if (app.state['adb'] == true) {
-            text = 'Plug in a phone with USB debugging on. Paired phones get direct access: no prompts, even with the screen off.';
+          if (app.state['adb'] == true && app.usbUnauthorized > 0) {
+            text = 'A phone is plugged in: unlock it and tap “Allow” on “Allow USB debugging?” '
+                '(tick “Always allow from this computer”).';
+            tone = Tone.warning;
+            icon = Icons.phonelink_lock_outlined;
+          } else if (app.state['adb'] == true) {
+            text = 'Plug in a phone with USB debugging on. Paired phones get direct access: no prompts, '
+                'real touch, sound, even with the screen off. It lasts until the phone restarts.';
           } else {
             text = 'Wired needs Android platform-tools (adb) on this PC. Install it, or use Local.';
             tone = Tone.warning;
@@ -675,6 +836,7 @@ class _SelectionBar extends StatelessWidget {
       );
 }
 
+/// Who is on this device right now: seeing (and controlling) its screen, hearing it, or finding it.
 class _SessionsBanner extends StatelessWidget {
   const _SessionsBanner();
 
@@ -682,26 +844,81 @@ class _SessionsBanner extends StatelessWidget {
   Widget build(BuildContext context) =>
       ListenableBuilder(listenable: AppState.instance, builder: (context, _) => _banner(context));
 
+  /// A session that's about finding this phone (its location, camera or microphone).
+  static bool _finding(Map<String, dynamic> s) =>
+      s['ch'] == Ch.find || s['source'] == 'camera' || s['source'] == 'mic';
+
+  static String _names(Iterable<Map<String, dynamic>> list) => list.map((s) => s['peerName']).toSet().join(', ');
+
   Widget _banner(BuildContext context) {
     final app = AppState.instance;
-    if (app.sessions.isEmpty) return const SizedBox.shrink();
-    final names = app.sessions.map((s) => s['peerName']).toSet().join(', ');
-    return Padding(
-      padding: const EdgeInsets.only(top: Space.md),
-      child: Callout(
-      icon: Icons.screen_share_outlined,
-      title: '$names is connected to this device',
-      message: 'It can see this screen and control it.',
-      action: TextButton(
-        onPressed: () async {
-          await app.updateNodeSettings({'allowControl': false});
-          if (Platform.isAndroid) await AndroidBridge.stopScreenCapture();
-          app.toast('Remote control turned off (turn it back on in Settings)');
-        },
-        child: const Text('Stop'),
-      ),
-      ),
-    );
+    final finding = app.sessions.where(_finding).toList();
+    final dex = app.sessions.where((s) => s['display'] == 'dex').toList();
+    final screen = app.sessions.where((s) => !_finding(s) && s['display'] != 'dex').toList();
+    if (finding.isEmpty && screen.isEmpty && dex.isEmpty) return const SizedBox.shrink();
+    final seeing = screen.any((s) => s['ch'] == Ch.video);
+    final hearing = screen.any((s) => s['ch'] == Ch.audio);
+    final control = app.nodeSettings['allowControl'] != false;
+    final does = [
+      if (seeing) 'see this screen',
+      if (seeing && control) 'control it',
+      if (hearing) 'hear its sound',
+    ];
+    final what = [
+      if (finding.any((s) => s['ch'] == Ch.find)) 'location',
+      if (finding.any((s) => s['source'] == 'camera')) 'camera',
+      if (finding.any((s) => s['source'] == 'mic')) 'microphone',
+    ];
+    return Column(children: [
+      if (dex.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: Space.md),
+          child: Callout(
+            icon: Icons.desktop_windows_outlined,
+            title: '${_names(dex)} shows this phone’s desktop',
+            message: 'Use this phone as its trackpad, like Samsung DeX’s own.',
+            action: FilledButton.tonal(
+              onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DexPadScreen())),
+              child: const Text('Trackpad'),
+            ),
+          ),
+        ),
+      if (finding.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: Space.md),
+          child: Callout(
+            icon: Icons.travel_explore,
+            tone: Tone.warning,
+            title: '${_names(finding)} is finding this phone',
+            message: 'Using its ${what.join(', ')}. Turn off Find this phone in Settings to block it.',
+            action: TextButton(
+              onPressed: () async {
+                await AndroidBridge.findStop();
+                app.toast('Stopped. Paired devices can still find this phone until you turn it off in Settings.');
+              },
+              child: const Text('Stop'),
+            ),
+          ),
+        ),
+      if (screen.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: Space.md),
+          child: Callout(
+            icon: Icons.screen_share_outlined,
+            title: '${_names(screen)} is connected to this device',
+            message: does.isEmpty ? null : 'It can ${does.join(', ').replaceFirst(RegExp(r', (?=[^,]*$)'), ' and ')}.',
+            action: TextButton(
+              // ends this sharing only: control stays allowed and direct access stays on
+              onPressed: () async {
+                await app.node.call('endScreenSessions');
+                if (Platform.isAndroid) await AndroidBridge.stopScreenCapture();
+                app.toast('Stopped. ${_names(screen)} can connect again later.');
+              },
+              child: const Text('Stop'),
+            ),
+          ),
+        ),
+    ]);
   }
 }
 
@@ -716,20 +933,30 @@ class _AndroidSetupCard extends StatelessWidget {
     final app = AppState.instance;
     final hs = app.hostStatus;
     if (hs.isEmpty) return const SizedBox.shrink();
-    final direct = hs['direct'] == true;
+    final state = hs['directState'] as String?;
+    final direct = hs['direct'] == true || state == 'standby';
+    final needsControl = !direct && hs['accessibility'] != true && app.nodeSettings['allowControl'] != false;
     final missing = <String>[
-      if (!direct && hs['accessibility'] != true) 'control by PCs (Accessibility)',
+      if (needsControl) 'control by PCs (Accessibility)',
       if (hs['allFiles'] != true) 'browsing all files',
       if (hs['battery'] == false) 'running in the background',
     ];
     if (missing.isEmpty) return const SizedBox.shrink();
+    // Direct access ended (a restart, an update): say so, rather than ask for setup done long ago.
+    final ended = needsControl && const {'restarted', 'updated', 'stopped'}.contains(state);
     return Padding(
       padding: const EdgeInsets.only(top: Space.md),
       child: Callout(
-        icon: Icons.verified_user_outlined,
+        icon: ended ? Icons.usb_off : Icons.verified_user_outlined,
         tone: Tone.warning,
-        title: 'Finish setting up this phone',
-        message: 'Allow ${missing.join(', ')}. Easiest: plug it into your PC once — Ecosystem sets it up.',
+        title: ended ? 'Direct access ended' : 'Finish setting up this phone',
+        message: ended
+            ? '${switch (state) {
+                'restarted' => 'This phone restarted, and a restart ends it.',
+                'updated' => 'Ecosystem was updated.',
+                _ => 'Android stopped it.',
+              }} Plug it into your PC once to bring it back: no prompts, real touch, sound.'
+            : 'Allow ${missing.join(', ')}. Easiest: plug it into your PC once — Ecosystem sets it up.',
         onTap: () => HomeScreen.page.value = 2,
       ),
     );
@@ -739,8 +966,11 @@ class _AndroidSetupCard extends StatelessWidget {
 /// A paired device: how it's reachable on the chosen connection, and what to do with it.
 /// Clicking it connects and shows its screen.
 class DeviceCard extends StatefulWidget {
-  const DeviceCard({super.key, required this.peer});
+  const DeviceCard({super.key, required this.peer, this.width});
   final PeerView peer;
+
+  /// How wide the list lays it out (null: as wide as the window).
+  final double? width;
 
   @override
   State<DeviceCard> createState() => _DeviceCardState();
@@ -749,9 +979,29 @@ class DeviceCard extends StatefulWidget {
 class _DeviceCardState extends State<DeviceCard> {
   String? _busy; // the action under way: screen, files, send, ring or clip
   bool _drag = false;
+  String? _soundSaid; // the Listen problem last shown
 
   AppState get app => AppState.instance;
   PeerView get p => widget.peer;
+
+  @override
+  void initState() {
+    super.initState();
+    Listening.instance.addListener(_listening);
+  }
+
+  @override
+  void dispose() {
+    Listening.instance.removeListener(_listening);
+    super.dispose();
+  }
+
+  /// Says once why Listen can't play (the button's tooltip keeps saying it).
+  void _listening() {
+    final problem = Listening.instance.problem(p.id);
+    if (problem != null && problem != _soundSaid && mounted) showToast(context, problem);
+    _soundSaid = problem;
+  }
 
   /// Short status, its tone and the longer explanation.
   (String, Tone, String) _status() {
@@ -824,6 +1074,47 @@ class _DeviceCardState extends State<DeviceCard> {
         }
       });
 
+  /// Installs this PC's version of Ecosystem on the phone, over adb.
+  void _updateApp() => _run('update', () async {
+        final ok = await confirm(
+          context,
+          'Update Ecosystem on ${p.name}?',
+          'This PC installs its own version of the app there, over USB debugging. '
+              'Ecosystem on ${p.name} closes for a moment and starts again by itself; '
+              'its pairings and settings stay.',
+          'Update',
+        );
+        if (!ok || !mounted) return;
+        showToast(context, 'Updating Ecosystem on ${p.name}… (up to a minute)');
+        final why = await app.installApp(p.id);
+        if (!mounted) return;
+        showToast(context, why ?? 'Ecosystem on ${p.name} is up to date');
+      });
+
+  /// The phone's desktop (Samsung DeX, or Android's own desktop mode) in a window here,
+  /// worked with this PC's mouse and keyboard.
+  void _dex() => _run('dex', () async {
+        final nav = Navigator.of(context);
+        if (!app.isDirect(p.id)) {
+          showToast(
+              context,
+              'The desktop needs direct access on ${p.name}: plug it into this PC once, '
+              'with USB debugging on');
+          return;
+        }
+        await app.prepare(p.id);
+        if (!mounted) return;
+        DesktopViewerScreen.show(nav, p, dex: true);
+      });
+
+  /// Control it with a trackpad only: no picture comes over (its own screen is in front of you).
+  void _trackpad() => _run('trackpad', () async {
+        final nav = Navigator.of(context);
+        await app.prepare(p.id);
+        if (!mounted) return;
+        unawaited(nav.push(MaterialPageRoute(builder: (_) => TrackpadScreen(peer: p))));
+      });
+
   void _files() => _run('files', () async {
         await app.prepare(p.id);
         if (!mounted) return;
@@ -856,6 +1147,9 @@ class _DeviceCardState extends State<DeviceCard> {
             action: SnackBarAction(label: 'Stop', onPressed: () => ringDevice(p, on: false).ignore()),
           );
         });
+      case 'find':
+        if (!mounted) return;
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => FindScreen(peer: p)));
       case 'clip':
         await _run('clip', () async {
           final sent = await sendClipboard(p);
@@ -930,8 +1224,28 @@ class _DeviceCardState extends State<DeviceCard> {
                   ),
                 if (direct)
                   const Tooltip(
-                    message: 'Direct access: no prompts, real touch, works with the screen off',
+                    message: 'Direct access: no prompts, real touch, its sound, works with the screen off',
                     child: StatusPill('Direct access', tone: Tone.accent, icon: Icons.bolt),
+                  )
+                else if (p.isPhone && reachable && app.peerDirect(p.id) == 'restarted')
+                  Tooltip(
+                    message: '${p.name} restarted, which ends direct access. '
+                        '${Plat.windows ? 'Plug it into this PC' : 'Plug it into your PC'} once to bring it back.',
+                    child: const StatusPill('Direct access ended', icon: Icons.usb_off),
+                  ),
+                if (app.appOutdated(p.id) != null)
+                  Tooltip(
+                    message: 'Ecosystem on ${p.name} is older than on this PC (some features need both new). '
+                        'Click to install this PC’s version there, over its USB-debugging link.',
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: busy ? null : _updateApp,
+                        child: StatusPill(_busy == 'update' ? 'Updating…' : 'Update app',
+                            tone: Tone.warning, icon: Icons.system_update_alt),
+                      ),
+                    ),
                   ),
               ]),
             ]),
@@ -949,8 +1263,10 @@ class _DeviceCardState extends State<DeviceCard> {
             onSelected: _menu,
             itemBuilder: (_) => [
               PopupMenuItem(value: 'rename', child: menuItem(Icons.edit_outlined, 'Rename')),
-              if (p.isPhone)
+              if (p.isPhone) ...[
                 PopupMenuItem(value: 'ring', child: menuItem(Icons.notifications_active_outlined, 'Ring phone')),
+                PopupMenuItem(value: 'find', child: menuItem(Icons.travel_explore, 'Find device')),
+              ],
               PopupMenuItem(value: 'clip', child: menuItem(Icons.content_paste_go, 'Send clipboard')),
               if (app.hasTunnel(p.id))
                 PopupMenuItem(value: 'disconnect', child: menuItem(Icons.link_off, 'Close remote link')),
@@ -964,28 +1280,61 @@ class _DeviceCardState extends State<DeviceCard> {
           child: Row(children: [
             Expanded(
               flex: 5,
-              child: reachable
-                  ? FilledButton.icon(
-                      style: FilledButton.styleFrom(padding: tight),
-                      onPressed: busy ? null : _screen,
-                      icon: connectIcon,
-                      label: connectLabel)
-                  : OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(padding: tight),
-                      onPressed: busy ? null : _screen,
-                      icon: connectIcon,
-                      label: connectLabel),
+              child: Row(children: [
+                Expanded(
+                  child: reachable
+                      ? FilledButton.icon(
+                          style: FilledButton.styleFrom(padding: tight, shape: _ConnectMenu.leftShape),
+                          onPressed: busy ? null : _screen,
+                          icon: connectIcon,
+                          label: connectLabel)
+                      : OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(padding: tight, shape: _ConnectMenu.leftShape),
+                          onPressed: busy ? null : _screen,
+                          icon: connectIcon,
+                          label: connectLabel),
+                ),
+                const SizedBox(width: 1),
+                _ConnectMenu(
+                  peer: p,
+                  filled: reachable,
+                  enabled: !busy,
+                  onPick: (mode) => switch (mode) {
+                    'trackpad' => _trackpad(),
+                    'dex' => _dex(),
+                    'webcam' => Navigator.push(
+                        context, MaterialPageRoute(builder: (_) => WebcamScreen(peer: widget.peer))),
+                    _ => _screen(),
+                  },
+                ),
+              ]),
             ),
             const SizedBox(width: Space.sm),
-            Expanded(
-              flex: 4,
-              child: OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(padding: tight),
+            // a narrow card (on a phone, or one of several side by side on a PC):
+            // Files as an icon, so Connect keeps its word
+            if ((widget.width ?? MediaQuery.sizeOf(context).width) < 480)
+              IconButton.outlined(
+                tooltip: 'Files on ${p.name}',
+                style: IconButton.styleFrom(
+                  side: const BorderSide(color: AppColors.borderStrong),
+                  minimumSize: const Size(40, 40),
+                  foregroundColor: AppColors.text,
+                ),
                 onPressed: busy ? null : _files,
-                icon: const Icon(Icons.folder_open_outlined, size: 18),
-                label: const Text('Files', maxLines: 1, overflow: TextOverflow.ellipsis),
+                icon: const Icon(Icons.folder_open_outlined, size: 20),
+              )
+            else
+              Expanded(
+                flex: 4,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(padding: tight),
+                  onPressed: busy ? null : _files,
+                  icon: const Icon(Icons.folder_open_outlined, size: 18),
+                  label: const Text('Files', maxLines: 1, overflow: TextOverflow.ellipsis),
+                ),
               ),
-            ),
+            const SizedBox(width: Space.sm),
+            ListenableBuilder(listenable: Listening.instance, builder: (_, _) => _ListenButton(peer: p)),
             const SizedBox(width: Space.sm),
             IconButton.outlined(
               tooltip: 'Send files to ${p.name}',
@@ -1010,6 +1359,126 @@ class _DeviceCardState extends State<DeviceCard> {
         _send(d.files.map((f) => f.path).toList());
       },
       child: card,
+    );
+  }
+}
+
+/// The other ways to connect, next to Connect (which shows the screen).
+class _ConnectMenu extends StatelessWidget {
+  const _ConnectMenu({required this.peer, required this.filled, required this.enabled, required this.onPick});
+  final PeerView peer;
+  final bool filled;
+  final bool enabled;
+  final ValueChanged<String> onPick;
+
+  static const leftShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.horizontal(left: Radius.circular(Radii.md), right: Radius.circular(3)));
+  static const _rightShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.horizontal(left: Radius.circular(3), right: Radius.circular(Radii.md)));
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    Widget item(String mode, IconData icon, String title, String caption) => MenuItemButton(
+          leadingIcon: Icon(icon, size: 20),
+          onPressed: () => onPick(mode),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 260),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                Text(title, style: t.bodyMedium),
+                Text(caption, style: t.bodySmall, softWrap: true),
+              ]),
+            ),
+          ),
+        );
+    return MenuAnchor(
+      alignmentOffset: const Offset(-200, 4),
+      menuChildren: [
+        item('screen', peer.isPhone ? Icons.smartphone_rounded : Icons.cast_rounded, 'See and control',
+            'Its screen here, with touch or mouse and keyboard'),
+        item('trackpad', Icons.touch_app_outlined, 'Trackpad only',
+            'Control it without its picture: you look at its own screen'),
+        // a phone's desktop, in a window on this PC (DeX on Samsung)
+        if (peer.platform == 'android' && Plat.windows)
+          item('dex', Icons.desktop_windows_outlined, 'Desktop (DeX)',
+              'Its desktop in a window, with this mouse and keyboard. Samsung DeX on One UI 8 or later. Needs direct access'),
+        // its camera and microphone for sites and apps on this PC
+        if (peer.platform == 'android' && Plat.windows)
+          item('webcam', Icons.videocam_outlined, 'Webcam & microphone',
+              'Its camera as “Ecosystem Camera” in sites and apps; its microphone through a virtual cable'),
+      ],
+      builder: (context, menu, _) {
+        final style = (filled ? FilledButton.styleFrom : OutlinedButton.styleFrom)(
+          padding: EdgeInsets.zero,
+          minimumSize: const Size(34, 40),
+          shape: _rightShape,
+        );
+        final icon = Icon(menu.isOpen ? Icons.expand_less : Icons.expand_more, size: 20);
+        void open() => menu.isOpen ? menu.close() : menu.open();
+        return Tooltip(
+          message: 'More ways to connect',
+          child: SizedBox(
+            width: 34,
+            child: filled
+                ? FilledButton(style: style, onPressed: enabled ? open : null, child: icon)
+                : OutlinedButton(style: style, onPressed: enabled ? open : null, child: icon),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Hear a device here without its screen ("Listen"), until clicked again.
+class _ListenButton extends StatelessWidget {
+  const _ListenButton({required this.peer});
+  final PeerView peer;
+
+  @override
+  Widget build(BuildContext context) {
+    final l = Listening.instance;
+    final on = l.isOn(peer.id);
+    final claimed = on && l.isClaimed(peer.id);
+    final playing = l.isPlaying(peer.id) || claimed;
+    final problem = l.problem(peer.id);
+    final starting = on && !playing && problem == null;
+    final color = !on
+        ? AppColors.text
+        : problem != null
+            ? AppColors.warningText
+            : AppColors.accentBright;
+    return IconButton.outlined(
+      tooltip: !on
+          ? 'Listen: hear ${peer.name} here, without its screen'
+          : problem ??
+              (claimed
+                  ? 'Its open screen plays the sound now (click to stop listening)'
+                  : playing
+                      ? 'Hearing ${peer.name} (click to stop)'
+                      : 'Starting the sound… (click to cancel)'),
+      style: IconButton.styleFrom(
+        side: BorderSide(
+            color: !on
+                ? AppColors.borderStrong
+                : problem != null
+                    ? AppColors.warning
+                    : AppColors.accent),
+        backgroundColor: on && problem == null ? AppColors.accentSoft : null,
+        minimumSize: const Size(40, 40),
+        foregroundColor: color,
+      ),
+      onPressed: () => l.toggle(peer),
+      icon: starting
+          ? SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: color))
+          : Icon(
+              problem != null
+                  ? Icons.headset_off_outlined
+                  : on
+                      ? Icons.headphones
+                      : Icons.headphones_outlined,
+              size: 20),
     );
   }
 }

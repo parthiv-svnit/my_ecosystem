@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,7 +6,9 @@ import '../app_state.dart';
 import '../core/constants.dart';
 import '../core/discovery.dart';
 import '../platform/android_bridge.dart';
+import '../platform/windows_startup.dart';
 import 'components.dart';
+import 'viewer/phone_hints.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -27,6 +27,8 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   UiSettings get s => app.ui;
   List<String> _ips = [];
   Map<String, bool> _perm = {};
+  List<Map<String, dynamic>> _findLog = const [];
+  final Set<String> _asked = {}; // permissions asked for here: asked again, Android stays silent
 
   @override
   void initState() {
@@ -57,8 +59,39 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       'allFiles': await AndroidBridge.allFilesAccess(),
       'notifications': await AndroidBridge.notificationsAllowed(),
       'battery': await AndroidBridge.batteryUnrestricted(),
+      'recordAudio': app.hostStatus['recordAudio'] == true,
     };
-    if (mounted) setState(() => _perm = p);
+    final log = await AndroidBridge.findLog();
+    if (mounted) {
+      setState(() {
+        _perm = p;
+        _findLog = log;
+      });
+    }
+  }
+
+  /// Asks Android for a permission; when it won't ask again (denied before), opens the app's settings.
+  Future<void> _ask(String name) async {
+    final again = !_asked.add(name);
+    final asked = await AndroidBridge.requestPermissions([name]);
+    if (!asked || again) {
+      await AndroidBridge.openAppSettings();
+      if (mounted) showToast(context, 'Allow it under Permissions, then come back.');
+    }
+  }
+
+  Future<void> _setFind(bool on) async {
+    await app.setAllowFind(on);
+    if (on && app.hostStatus['find'] is Map) {
+      final can = (app.hostStatus['find'] as Map).cast<String, dynamic>();
+      // location first (background location can only be asked for after it)
+      final need = [
+        if (can['location'] != true) 'location',
+        if (can['notifications'] != true) 'notifications',
+      ];
+      if (need.isNotEmpty) await AndroidBridge.requestPermissions(need);
+    }
+    await _refreshPerms();
   }
 
   void _ui(VoidCallback f) {
@@ -72,13 +105,28 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   }
 
   Future<void> _startWithWindows(bool on) async {
-    const key = r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run';
-    if (on) {
-      await Process.run('reg', ['add', key, '/v', 'Ecosystem', '/t', 'REG_SZ', '/d', '"${Platform.resolvedExecutable}" --minimized', '/f']);
-    } else {
-      await Process.run('reg', ['delete', key, '/v', 'Ecosystem', '/f']);
+    final ok = await app.setStartWithWindows(on);
+    if (!mounted) return;
+    setState(() {});
+    if (!ok) showToast(context, 'Windows didn’t accept the change. Try again, or use Task Manager → Startup apps.');
+  }
+
+  String _startupSubtitle() {
+    final st = app.startup;
+    if (!WindowsStartup.supported) {
+      return st.on
+          ? 'This development build can’t change it: it starts ${_shortExe(st.command)}'
+          : 'Only the built app (dist folder or installed) can start with Windows';
     }
-    _ui(() => s.startWithWindows = on);
+    if (st.registered && st.disabled) return 'Turned off in Task Manager → Startup apps. Switch on to allow it again.';
+    if (st.on) return 'Starts hidden in the tray when you sign in, so your devices can always reach this PC';
+    return 'Off: devices can reach this PC only while Ecosystem is open';
+  }
+
+  static String _shortExe(String cmd) {
+    final exe = exeOfCommand(cmd);
+    final parts = exe.split(r'\');
+    return parts.length > 3 ? '…\\${parts.sublist(parts.length - 3).join(r'\')}' : exe;
   }
 
   @override
@@ -88,7 +136,8 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       builder: (context, _) {
         final phone = MediaQuery.sizeOf(context).width < 600;
         final pad = phone ? Space.lg : Space.xxl;
-        final content = ListView(
+        final body = CenteredListView(
+          maxWidth: 780,
           padding: EdgeInsets.fromLTRB(pad, widget.embedded ? (phone ? Space.md : 28) : Space.sm, pad, 48),
           children: [
             if (widget.embedded) ...[
@@ -98,20 +147,183 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
             ..._sections(),
           ],
         );
-        final body = Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 780), child: content),
-        );
         if (widget.embedded) return SafeArea(bottom: false, child: body);
         return Scaffold(appBar: AppBar(title: const Text('Settings')), body: body);
       },
     );
   }
 
+  /// What direct access is doing on this phone, and what brings it back.
+  (String, String) _directText() {
+    final hs = app.hostStatus;
+    final direct = hs['direct'] == true;
+    if (direct) {
+      final touch = hs['directInput'] != false;
+      final setting = injectSetting((hs['maker'] as String? ?? '').toLowerCase());
+      return (
+        'On — controlled as if it were in your hand',
+        touch
+            ? 'No “Start now” prompt, real touch and keys, its sound on the PC, works with the screen off. '
+                'It lasts until the phone restarts.'
+            : 'On, but this phone blocks touch from it: turn on ${setting ?? 'input from USB debugging'} in '
+                'Developer options.',
+      );
+    }
+    final auto = hs['autoConsent'] == true;
+    final after = auto
+        ? 'Screen sharing still starts without asking (your PC allowed it). Plug the phone into your PC once to bring '
+            'back real touch, sound and screen-off control.'
+        : 'Plug the phone into your PC once (USB debugging on, Ecosystem running there) to bring it back.';
+    return switch (hs['directState']) {
+      'standby' => (
+          'On — resting',
+          'Unplugging closed it; it starts again by itself as soon as one of your devices connects. '
+              'It lasts until the phone restarts.',
+        ),
+      'restarted' => ('Ended when the phone restarted', 'Android ends it at every restart. $after'),
+      'updated' => ('Ended when Ecosystem was updated', after),
+      'stopped_here' => ('Turned off', after),
+      'stopped' => ('Stopped', 'Android stopped it. $after'),
+      'off' => ('Off', 'Turn on “Let paired devices control this device” above first.'),
+      _ => (
+          'Not set up yet',
+          'Plug this phone into your PC once (USB debugging on) with Ecosystem running there: no more prompts, '
+              'real touch, its sound on the PC, and control with the phone’s screen off.',
+        ),
+    };
+  }
+
+  /// Keep direct access after unplugging: what it does, and the one step it may still need.
+  Widget _keepDirectTile() {
+    final hs = app.hostStatus;
+    final keep = hs['keepUnplugged'] != false;
+    final allowed = hs['adbAllowed'] == true;
+    final String sub;
+    Widget? step;
+    if (!keep) {
+      // Turning it off can't close what a PC turned on earlier without restarting adbd (that would
+      // end direct access right now): say how long it stays.
+      final open = hs['adbTcp'] == true
+          ? ' USB debugging stays reachable on your network until this phone restarts '
+              '(any computer still needs your OK on this phone).'
+          : '';
+      sub = 'Off: on many phones unplugging ends direct access, until the phone is plugged in again.$open';
+    } else if (allowed) {
+      sub = 'If unplugging ends it, this phone starts it again by itself, until it restarts. Meanwhile '
+          'USB debugging also listens on your network; any other computer still needs your OK on this phone.';
+    } else if (hs['adbTcp'] == true) {
+      sub = 'One step left: tap Allow, then in Android’s prompt tick “Always allow” and tap Allow.';
+      step = Align(
+        alignment: Alignment.centerLeft,
+        child: FilledButton.tonal(onPressed: AndroidBridge.allowDirectRestart, child: const Text('Allow')),
+      );
+    } else {
+      sub = 'Set up the next time this phone is plugged into your PC (it asks you to allow it once).';
+    }
+    return SettingsSwitch(
+      icon: Icons.usb_off_outlined,
+      title: 'Keep it after unplugging',
+      subtitle: sub,
+      value: keep,
+      below: step,
+      onChanged: (v) async {
+        await AndroidBridge.setKeepDirect(v);
+        await app.refreshHostStatus();
+      },
+    );
+  }
+
+  List<Widget> _findSection() {
+    final hs = app.hostStatus;
+    final can = (hs['find'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final on = app.allowFind;
+    final t = Theme.of(context).textTheme;
+    Widget perm(IconData icon, String title, String sub, bool ok, String name, {bool enabled = true}) => SettingsTile(
+          icon: icon,
+          title: title,
+          subtitle: sub,
+          trailing: ok
+              ? const StatusPill('Allowed', tone: Tone.success)
+              : FilledButton.tonal(onPressed: enabled ? () => _ask(name) : null, child: const Text('Allow')),
+        );
+    return [
+      SettingsGroup(title: 'Find this phone', children: [
+        SettingsSwitch(
+          icon: Icons.travel_explore,
+          title: 'Let my paired devices find this phone',
+          subtitle: 'If it’s lost: its live location, ringing, and its camera and microphone, also while it’s locked. '
+              'This phone shows a notification each time, and keeps a log.',
+          value: on,
+          onChanged: _setFind,
+        ),
+        if (on) ...[
+          perm(Icons.my_location, 'Location', can['precise'] == false && can['location'] == true
+              ? 'Approximate only: allow precise location for an exact spot'
+              : 'Where it is', can['precise'] == true, 'location'),
+          perm(Icons.share_location, 'Location all the time', 'So it can answer after a restart, before Ecosystem is opened',
+              can['background'] == true, 'background_location', enabled: can['location'] == true),
+          perm(Icons.photo_camera_outlined, 'Camera', 'See what’s around it', can['camera'] == true, 'camera'),
+          perm(Icons.mic_none_outlined, 'Microphone', 'Hear what’s around it (also lets PCs hear this phone’s sound)',
+              can['mic'] == true || hs['recordAudio'] == true, 'microphone'),
+          perm(Icons.notifications_outlined, 'Notifications', 'Shows when a device is finding this phone',
+              can['notifications'] == true, 'notifications'),
+          if (can['location_on'] == false)
+            const SettingsTile(
+              icon: Icons.location_off_outlined,
+              iconTone: Tone.warning,
+              title: 'Location is off on this phone',
+              subtitle: 'Turn it on in quick settings. With direct access, the device finding it can turn it on.',
+            ),
+        ],
+      ]),
+      if (on || _findLog.isNotEmpty) ...[
+        const SizedBox(height: Space.md),
+        SettingsGroup(title: 'Who found this phone', children: [
+          if (_findLog.isEmpty)
+            const SettingsTile(title: 'Nobody yet', subtitle: 'Every time a device finds this phone, it’s listed here.')
+          else ...[
+            for (final e in _findLog.reversed.take(20))
+              SettingsTile(
+                icon: switch (e['what']) {
+                  'camera' => Icons.photo_camera_outlined,
+                  'microphone' => Icons.mic_none_outlined,
+                  _ => Icons.location_on_outlined,
+                },
+                title: '${e['peer'] ?? 'A device'} · ${e['what'] ?? 'location'}',
+                subtitle: e['t'] is num ? _when(DateTime.fromMillisecondsSinceEpoch((e['t'] as num).toInt())) : null,
+              ),
+            SettingsTile(
+              title: _findLog.length > 20 ? 'And ${_findLog.length - 20} earlier' : '',
+              trailing: TextButton(
+                onPressed: () async {
+                  await AndroidBridge.clearFindLog();
+                  await _refreshPerms();
+                },
+                child: const Text('Clear'),
+              ),
+            ),
+          ],
+        ]),
+      ],
+      if (!on)
+        Padding(
+          padding: const EdgeInsets.only(top: Space.sm, left: Space.xs, right: Space.xs),
+          child: Text('Off: nobody can find this phone. Turn it on before it’s lost: it can’t be turned on from afar.',
+              style: t.bodySmall),
+        ),
+    ];
+  }
+
+  static String _when(DateTime t) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)} · ${timeAgo(t)}';
+  }
+
   List<Widget> _sections() {
     final ns = app.nodeSettings;
     final me = app.me;
-    final direct = app.hostStatus['direct'] == true;
+    final direct = app.hostStatus['direct'] == true || app.hostStatus['directState'] == 'standby';
+    final (directTitle, directSub) = _directText();
     const gap = SizedBox(height: Space.xl);
     return [
       SettingsGroup(title: 'This device', children: [
@@ -177,17 +389,31 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
           SettingsTile(
             icon: Icons.bolt,
             iconTone: direct ? Tone.accent : Tone.neutral,
-            title: direct ? 'On — controlled as if it were in your hand' : 'Off',
-            subtitle: direct
-                ? 'No “Start now” prompt, real touch and keys, works with the screen off. Stays on until the phone restarts.'
-                : app.hostStatus['autoConsent'] == true
-                    ? 'Screen sharing starts without asking (granted by your PC). Plug the phone into the PC once after '
-                        'each restart for full direct access (real touch, screen off).'
-                    : 'Plug this phone into your PC once (USB debugging on) with Ecosystem running there: no more '
-                        'prompts, and control with the phone’s screen off.',
+            title: directTitle,
+            subtitle: directSub,
             trailing: direct ? TextButton(onPressed: AndroidBridge.directStop, child: const Text('Turn off')) : null,
           ),
+          _keepDirectTile(),
         ]),
+        gap,
+        SettingsGroup(title: 'Battery', children: [
+          SettingsSwitch(
+            icon: Icons.nights_stay_outlined,
+            title: 'Stay reachable with the screen off',
+            subtitle: app.hostStatus['stayAwake'] == true
+                ? 'On: answers at once, and Remote reaches it while it sleeps. Uses more battery; it lets go '
+                    'below 10%.'
+                : 'Off: asleep on battery, it still answers your devices on the same network (after a moment), '
+                    'but not over Remote. Always on while charging.',
+            value: app.hostStatus['stayAwake'] == true,
+            onChanged: (v) async {
+              await app.setStayAwake(v);
+              if (mounted) setState(() {});
+            },
+          ),
+        ]),
+        gap,
+        ..._findSection(),
         gap,
         SettingsGroup(
           title: 'Phone permissions',
@@ -203,6 +429,14 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                       _perm['notifications']!, AndroidBridge.requestNotifications),
                   _permTile(Icons.battery_charging_full, 'Run in the background', 'Stay reachable when the app is closed',
                       _perm['battery']!, AndroidBridge.requestBatteryUnrestricted),
+                  if ((app.hostStatus['sdk'] as num? ?? 0) >= 29)
+                    _permTile(
+                        Icons.volume_up_outlined,
+                        'Sound without direct access',
+                        'Lets your devices hear this phone while it shares its screen. Android calls it “Microphone”; '
+                            'direct access doesn’t need it.',
+                        _perm['recordAudio'] ?? false,
+                        () => _ask('microphone')),
                   SettingsTile(
                     icon: Icons.screen_share_outlined,
                     title: 'Screen sharing',
@@ -246,7 +480,14 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
         ),
       ]),
       gap,
-      SettingsGroup(title: 'Picture (when viewing other devices)', children: [
+      SettingsGroup(title: 'Picture and sound (when viewing other devices)', children: [
+        SettingsSwitch(
+          icon: Icons.volume_up_outlined,
+          title: 'Play the sound of the device on show',
+          subtitle: 'PCs, and phones with direct access (or Android 10+ while sharing its screen)',
+          value: s.sound,
+          onChanged: (v) => _ui(() => s.sound = v),
+        ),
         SettingsTile(
           icon: Icons.aspect_ratio,
           title: 'Resolution',
@@ -402,8 +643,24 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
           SettingsSwitch(
             icon: Icons.power_settings_new,
             title: 'Start with Windows',
-            value: s.startWithWindows,
-            onChanged: _startWithWindows,
+            subtitle: _startupSubtitle(),
+            value: app.startup.on,
+            onChanged: WindowsStartup.supported ? _startWithWindows : null,
+          ),
+          SettingsSwitch(
+            icon: Icons.ios_share_rounded,
+            title: 'Send with Ecosystem from Explorer',
+            subtitle: WindowsStartup.supported
+                ? 'Right-click files or folders → Send with Ecosystem (on Windows 11 under “Show more options”), '
+                    'and Send to → Ecosystem'
+                : 'Only the built app (dist folder or installed) adds this',
+            value: app.explorerMenu,
+            onChanged: WindowsStartup.supported
+                ? (v) async {
+                    final ok = await app.setExplorerMenu(v);
+                    if (mounted && !ok) showToast(context, 'Windows didn’t accept the change. Try again.');
+                  }
+                : null,
           ),
         ]),
       ],
@@ -411,9 +668,9 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       SettingsGroup(title: 'About', children: [
         SettingsTile(
           icon: Icons.info_outline,
-          title: 'Ecosystem 3.0 · protocol v${Eco.protocol}',
+          title: app.appVersion.isEmpty ? 'Ecosystem' : 'Ecosystem ${app.appVersion}',
           subtitle: 'Device id ${(me['id'] as String? ?? '').padRight(8).substring(0, 8)} · '
-              'key ${(me['fp'] as String? ?? '').padRight(16).substring(0, 16)}',
+              'key ${(me['fp'] as String? ?? '').padRight(16).substring(0, 16)} · protocol ${Eco.protocol}',
         ),
       ]),
     ];

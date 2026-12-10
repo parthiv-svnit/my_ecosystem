@@ -34,7 +34,8 @@ class TransfersScreen extends StatelessWidget {
                 ? IconButton(tooltip: 'Clear finished', onPressed: app.clearTransfers, icon: const Icon(Icons.clear_all))
                 : TextButton(onPressed: app.clearTransfers, child: const Text('Clear finished')),
         ];
-        final content = ListView(
+        final body = CenteredListView(
+          maxWidth: 900,
           padding: EdgeInsets.fromLTRB(pad, embedded ? (phone ? Space.md : 28) : Space.sm, pad, 48),
           children: [
             if (embedded) ...[
@@ -67,10 +68,6 @@ class TransfersScreen extends StatelessWidget {
               _group(finished),
             ],
           ],
-        );
-        final body = Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 900), child: content),
         );
         if (embedded) return SafeArea(bottom: false, child: body);
         return Scaffold(appBar: AppBar(title: const Text('Transfers'), actions: [...actions, const SizedBox(width: 8)]), body: body);
