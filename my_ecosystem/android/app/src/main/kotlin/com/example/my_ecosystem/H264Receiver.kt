@@ -45,7 +45,7 @@ class H264Receiver(
     @Volatile private var running = false
     @Volatile private var surfaceValid = true
     @Volatile private var codecBroken = false
-    private var socket: Socket? = null
+    @Volatile private var socket: Socket? = null
     private var out: OutputStream? = null
     private val outLock = Any()
     private val codecLock = Any()
@@ -149,12 +149,16 @@ class H264Receiver(
 
     private fun readLoop() {
         var closedByError = false
+        // Published before connecting, so stop() can close it at any moment: a receiver
+        // stopped while it was still connecting used to stay connected (unread) and leave
+        // the host streaming into it, a second stream next to the new one.
+        val s = Socket()
+        socket = s
         try {
-            val s = Socket()
+            if (!running) return
             s.tcpNoDelay = true
             s.receiveBufferSize = 1 shl 20
             s.connect(InetSocketAddress(host, port), 5000)
-            socket = s
             synchronized(outLock) {
                 out = s.getOutputStream()
                 out!!.write("HELLO $hello\n".toByteArray(Charsets.UTF_8))
@@ -162,6 +166,7 @@ class H264Receiver(
             }
             val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
             val line = readLine(input)
+            if (!running) return
             if (!line.startsWith("OK ")) {
                 emit(mapOf("event" to "error", "message" to line.ifEmpty { "handshake failed" }))
                 return
@@ -206,6 +211,7 @@ class H264Receiver(
             closedByError = running
             if (running) emit(mapOf("event" to "error", "message" to (e.message ?: e.toString())))
         } finally {
+            try { s.close() } catch (_: IOException) {}
             if (running) emit(mapOf("event" to "closed", "error" to closedByError))
         }
     }

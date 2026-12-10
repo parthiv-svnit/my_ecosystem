@@ -20,7 +20,35 @@ log = logging.getLogger("capture")
 logging.getLogger("dxcam").setLevel(logging.CRITICAL)
 logging.getLogger("comtypes").setLevel(logging.WARNING)
 
-_failed_backends: set[str] = set()
+# backend -> when it last failed. A failure is retried after a while: one at a bad moment
+# (sleep, resume, a display change) used to leave every later session on slow GDI capture
+# until the engine restarted.
+_failed_backends: dict[str, float] = {}
+_RETRY_AFTER = {"dxcam": 600.0, "wgc": 30.0}
+_mss_warned = False
+
+
+def _usable(backend: str) -> bool:
+    t = _failed_backends.get(backend)
+    return t is None or time.monotonic() - t > _RETRY_AFTER.get(backend, 60.0)
+
+
+def _windows_capture():
+    """windows-capture's WindowsCapture class. The package imports OpenCV when it loads, only
+    to save frames to image files (never done here); the app's build leaves OpenCV out (it is
+    huge), so an empty stand-in takes its place - else every session fell back to GDI."""
+    import sys
+
+    if sys.modules.get("cv2") is None:
+        try:
+            import cv2  # type: ignore # noqa: F401
+        except ImportError:
+            import types
+
+            sys.modules["cv2"] = types.ModuleType("cv2")
+    from windows_capture import WindowsCapture  # type: ignore
+
+    return WindowsCapture
 
 
 class _NoFrames(RuntimeError):
@@ -44,30 +72,35 @@ class Capturer:
         self._wgc_control = None
         self._closed = threading.Event()
         self._first = threading.Event()
-        if "dxcam" not in _failed_backends:
+        global _mss_warned
+        if _usable("dxcam"):
             try:
                 self._open_dxcam()
                 self.backend = "dxcam"
+                _failed_backends.pop("dxcam", None)
             except Exception as e:  # noqa: BLE001 - any failure means "fall back"
-                _failed_backends.add("dxcam")
+                _failed_backends["dxcam"] = time.monotonic()
                 log.info("DXGI duplication unavailable (%s)", e)
-        if self.backend is None and sink is not None and "wgc" not in _failed_backends:
+        if self.backend is None and sink is not None and _usable("wgc"):
             try:
                 self._open_wgc(wgc_interval_ms)
                 self.backend = "wgc"
                 self.push = True
+                _failed_backends.pop("wgc", None)
             except Exception as e:  # noqa: BLE001
                 if not isinstance(e, _NoFrames):
-                    _failed_backends.add("wgc")
+                    _failed_backends["wgc"] = time.monotonic()
                 log.info("Windows Graphics Capture unavailable (%s)", e)
+                # into engine.log too (host.stats_log), where a slow session is looked into
+                logging.getLogger("eco.stream").info("capture: Windows Graphics Capture unavailable (%s)", e)
         if self.backend is None:
             import mss
             self._mss = mss.mss()
             mons = self._mss.monitors[1:]
             self._monitor = next((m for m in mons if m["left"] == 0 and m["top"] == 0), mons[0])
             self.backend = "mss"
-            if "mss-warned" not in _failed_backends:
-                _failed_backends.add("mss-warned")
+            if not _mss_warned:
+                _mss_warned = True
                 log.warning("using slow GDI capture (mss, ~30 FPS)")
 
     def _open_dxcam(self):
@@ -77,7 +110,7 @@ class Capturer:
             raise RuntimeError("dxcam.create returned None")
 
     def _open_wgc(self, interval_ms: int | None):
-        from windows_capture import WindowsCapture  # type: ignore
+        WindowsCapture = _windows_capture()  # noqa: N806
 
         def start(min_interval_ms):
             cap = WindowsCapture(cursor_capture=False, draw_border=False, monitor_index=None,

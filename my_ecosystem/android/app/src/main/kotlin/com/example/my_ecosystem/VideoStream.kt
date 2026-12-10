@@ -91,8 +91,10 @@ class VideoStream(
         private const val RING = 512
         private const val MIN_BITRATE = 300_000
         private const val PROBE_EVERY = 8_000_000_000L // ns without a frame into an empty pipe before a drain
-        private const val PROBE_MAX = 20_000_000_000L // ns a drain may take: until a backlog is really gone
+        private const val PROBE_EVERY_REMOTE = 15_000_000_000L // ...over the internet (a drain costs a round trip)
         private const val MAX_DELAY = 1_000_000_000L // ns a frame may be in flight, whatever the link
+        private const val STALL_MIN = 2_000_000_000L // ns without an acknowledgement before giving up on
+        private const val STALL_MAX = 6_000_000_000L // what's in flight (4 budgets, within these bounds)
         private const val RTT_BUCKET = 10_000_000_000L // base round trip = minimum over the last 3 of these
         private const val BW_BUCKET = 2_000_000_000L // link rate = maximum delivery rate over the last 5
         private const val SEC = 1_000_000_000L
@@ -120,6 +122,7 @@ class VideoStream(
     // remote viewers ask to start low and climb (a big first burst would sit in a slow link)
     @Volatile private var bitrate = hello.optDouble("start_mbps", 0.0).let { if (it > 0) min(target, mbps(it)) else target }
     private val acks = hello.optBoolean("ack", false)
+    private val remote = hello.optBoolean("remote", false) || hello.optDouble("start_mbps", 0.0) > 0
     private val startLevel = hello.optInt("enc_level", 0).coerceIn(0, 2) // diagnostics
     private val outLock = Object()
     @Volatile private var codec: MediaCodec? = null
@@ -138,8 +141,11 @@ class VideoStream(
     private val bwMax = DoubleArray(5) // bytes/s per BW_BUCKET
     private var bwBucketStart = 0L
     private var lastRtt = 0L
+    private var srtt = 0.0   // smoothed round trip, ns...
+    private var rttvar = 0.0 // ...and its mean deviation (jitter), as TCP keeps them
     private var cleanAt = System.nanoTime() // last frame sent with nothing else in flight
     private var probingSince = 0L
+    private var lastAckAt = System.nanoTime() // or the last stall reset
     @Volatile private var suspended = false
     private var suspendStart = 0L
     private var suspendedNs = 0L
@@ -172,6 +178,15 @@ class VideoStream(
     private fun config(j: JSONObject) = send(PKT_CONFIG, j.toString().toByteArray())
 
     fun status(s: String) = config(JSONObject().put("status", s))
+
+    /** Something about the picture changed (from any thread): the viewer gets it as a config packet. */
+    fun tell(j: JSONObject) {
+        try {
+            config(j)
+        } catch (_: Exception) {
+            // the viewer left: the stream's own loop notices
+        }
+    }
 
     /** Runs until the viewer leaves or the source dies. The caller has sent `OK`. */
     fun run() {
@@ -343,8 +358,13 @@ class VideoStream(
 
     // -------------------------------------------------------- flow control --
 
+    /** Frames sent so far: a source can tell from it whether its picture is moving. */
+    @Volatile var framesSent = 0L
+        private set
+
     private fun sentFrame(size: Int) {
         val now = System.nanoTime()
+        framesSent++
         synchronized(fc) {
             if (sent == acked) cleanAt = now
             sent++
@@ -357,10 +377,14 @@ class VideoStream(
         evaluate(now)
     }
 
-    private fun onAck(n: Long) {
+    private fun onAck(count: Long) {
         val now = System.nanoTime()
         synchronized(fc) {
-            if (n <= acked || n > sent) return
+            // A count that runs ahead of what was sent means "everything arrived" (not: ignore it
+            // for good, which would leave the stream waiting).
+            val n = min(count, sent)
+            if (n <= acked) return
+            lastAckAt = now
             var got = 0L
             var s = acked + 1
             while (s <= n) {
@@ -373,6 +397,12 @@ class VideoStream(
             if (sent - n < RING) {
                 val rtt = now - sendTimes[(n % RING).toInt()]
                 lastRtt = rtt
+                if (srtt > 0) {
+                    rttvar = 0.75 * rttvar + 0.25 * Math.abs(rtt - srtt)
+                    srtt = 0.875 * srtt + 0.125 * rtt
+                } else {
+                    srtt = rtt.toDouble()
+                }
                 if (now - rttBucketStart > RTT_BUCKET) {
                     rttMin[2] = rttMin[1]; rttMin[1] = rttMin[0]; rttMin[0] = Long.MAX_VALUE
                     rttBucketStart = now
@@ -406,7 +436,17 @@ class VideoStream(
         return if (m == Long.MAX_VALUE) 40 * MS else m
     }
 
-    private fun budget(): Long = min(MAX_DELAY, baseRtt() + max(30 * MS, 2 * (SEC / max(1, fps))))
+    /** Base round trip plus room for the link's jitter (Wi-Fi and mobile radios hold single frames
+     *  back 100+ ms now and then): twice its mean deviation, at most one more base round trip (at
+     *  least 100 ms), so a backlog of our own can never pass for jitter. */
+    private fun budget(): Long {
+        val base = baseRtt()
+        val jitter = min((2 * rttvar).toLong(), max(100 * MS, base))
+        return min(MAX_DELAY, base + max(max(30 * MS, 2 * (SEC / max(1, fps))), jitter))
+    }
+
+    /** A drain waits a few round trips at most: on a link that stalls longer, it'd only freeze the picture. */
+    private fun drainLimit(): Long = min(2 * SEC, max(250 * MS, 2 * baseRtt() + (4 * rttvar).toLong()))
 
     private fun setSuspended(s: Boolean, now: Long) {
         if (s == suspended) return
@@ -426,15 +466,29 @@ class VideoStream(
             val known = rttMin.min() != Long.MAX_VALUE
             // bytes the link delivers within one budget (0 = not measured yet)
             val linkBytes = bwMax.max() * budget / SEC * 1.25
+            if (inflight > 0 && now - max(lastAckAt, sendTimes[((acked + 1) % RING).toInt()]) >
+                min(STALL_MAX, max(STALL_MIN, 4 * budget))) {
+                // Nothing acknowledged for a while: the link stalled. The stream is reliable, so
+                // nothing was lost: forget what's in flight and go on, a frame now and then, rather
+                // than freeze the picture for as long as the stall lasts.
+                acked = sent
+                inflightBytes = 0
+                probingSince = 0L
+                lastAckAt = now
+                cleanAt = now
+                setSuspended(false, now)
+                return
+            }
             if (probingSince != 0L) {
-                // Draining: nothing new until all of it is acknowledged (bounded).
-                if (inflight > 0 && now - probingSince < PROBE_MAX) {
+                // Draining: nothing new until all of it is acknowledged (briefly).
+                if (inflight > 0 && now - probingSince < drainLimit()) {
                     setSuspended(true, now)
                     return
                 }
+                if (inflight > 0) cleanAt = now // it didn't empty in time: try again a while later
                 probingSince = 0L
             }
-            if (known && inflight > 0 && now - cleanAt >= PROBE_EVERY) {
+            if (known && inflight > 0 && now - cleanAt >= if (remote) PROBE_EVERY_REMOTE else PROBE_EVERY) {
                 probingSince = now
                 setSuspended(true, now)
                 return

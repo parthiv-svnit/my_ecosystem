@@ -4,13 +4,14 @@ The engine only listens on 127.0.0.1. Remote devices never talk to it
 directly: the Ecosystem app's node authenticates them (TLS + pairing keys)
 and then opens a local connection here, starting with
 
-    HELLO {"token": <engine token>, "ch": "control"|"video"|"cursor", "peer": <name>, ...}
+    HELLO {"token": <engine token>, "ch": "control"|"video"|"cursor"|"audio", "peer": <name>, ...}
 
 and the engine answers `OK {json}` or `ERR <reason>`.
 
 control  text lines, client -> host (see CommandHandler); host -> client: PONG, CLIP
 video    framed packets host -> client; client -> host lines: KEYFRAME, SET {json}
 cursor   framed packets host -> client
+audio    framed packets host -> client: this PC's sound as Opus (see audio.py)
 """
 
 import base64
@@ -31,6 +32,16 @@ from .codecs import H264Encoder, JpegEncoder, pick_h264_encoder, scaled_size
 from .wire import PacketType, read_line, send_line, send_packet, tune
 
 log = logging.getLogger("host")
+
+_audio_state: list = []
+
+
+def _audio_ok() -> bool:
+    """This PC can share its sound (checked once: it opens the audio device list)."""
+    if not _audio_state:
+        from .audio import available
+        _audio_state.append(available())
+    return _audio_state[0]
 
 
 class HostServer:
@@ -72,9 +83,11 @@ class HostServer:
             return conn.close()
         conn.settimeout(None)
         ch = req.get("ch")
-        handler = {"control": self._control, "video": self._video, "cursor": self._cursor}.get(ch)
+        handler = {"control": self._control, "video": self._video, "cursor": self._cursor,
+                   "audio": self._audio}.get(ch)
         if handler is None:
-            send_line(conn, "ERR unknown_channel")
+            # e.g. "find": finding a lost device is for phones
+            send_line(conn, "ERR unsupported_channel")
             return conn.close()
         with self._lock:
             self._next_id += 1
@@ -103,7 +116,14 @@ class HostServer:
         _, _, w, h = win32.primary_monitor_rect()
         enc = pick_h264_encoder()
         return {"platform": "windows", "screen_w": w, "screen_h": h, "host": socket.gethostname(),
-                "h264": enc is not None, "encoder": enc[0] if enc else "jpeg"}
+                "h264": enc is not None, "encoder": enc[0] if enc else "jpeg",
+                "audio": "direct" if _audio_ok() else "none"}
+
+    # ------------------------------------------------------------- audio --
+
+    def _audio(self, conn: socket.socket, req: dict):
+        from .audio import AudioSession
+        AudioSession(conn, req).run()
 
     # ----------------------------------------------------------- control --
 
@@ -343,11 +363,13 @@ class _LatestFrame:
         self._cv = threading.Condition()
         self._frame = None
         self._seq = 0
+        self.puts = 0  # pictures put here since the stats last read it (a frozen picture: was it the capture?)
 
     def put(self, frame):
         with self._cv:
             self._frame = frame
             self._seq += 1
+            self.puts += 1
             self._cv.notify()
 
     def take(self, last_seq: int, timeout: float):
@@ -425,6 +447,16 @@ class _SharedCapture:
             if self._cap is None:
                 return None, False
             return self._cap.grab()
+
+    def describe(self) -> str:
+        """Backend and how long ago it last delivered a new picture (for the stats log)."""
+        cap = self._cap
+        if cap is None:
+            return "none"
+        if not cap.push:
+            return cap.backend or "?"
+        age = time.perf_counter() - cap.last_push if cap.last_push else -1.0
+        return "%s/%.1fs%s" % (cap.backend, age, "/closed" if cap.closed else "")
 
     def release(self, sink):
         with self._lock:
@@ -508,7 +540,14 @@ class VideoSession:
     (a stream stuck many seconds behind). A frame sent while nothing else is in
     flight measures it as it is; when none has been for PROBE_EVERY (steady
     motion), the stream drains - waits until everything sent is acknowledged -
-    and the next frame measures it.
+    and the next frame measures it. A drain is short (a few round trips at
+    most): on a link that stalls now and then, waiting it out would freeze
+    the picture for as long as the stall lasts.
+
+    Wi-Fi and mobile links delay single frames by 100+ ms now and then (radio
+    power saving, scheduling) without any backlog of ours. The budget allows
+    for that jitter (twice its running mean deviation, at most one base round
+    trip more) - otherwise every such delay would hold the stream back.
 
     H.264 bitrate: every change costs NVENC a keyframe (a moment of blur), so
     it changes rarely and only on evidence. What the link carries comes from
@@ -534,8 +573,10 @@ class VideoSession:
     MIN_BITRATE = 0.3e6
     MAX_DELAY = 1.0        # s a frame may be in flight, whatever the link
     PROBE_EVERY = 8.0      # s without a frame sent into an empty pipe before a drain
-    PROBE_MAX_WAIT = 20.0  # s a drain may take: it runs until a backlog is really gone
-    STALL_RESET = 12.0     # s without any acknowledgement before giving up on what's in flight
+    PROBE_EVERY_REMOTE = 15.0  # ...over the internet, where each drain costs a round trip of picture
+    STALL_MIN = 2.0        # s without any acknowledgement before giving up on what's in flight...
+    STALL_MAX = 6.0        # ...(4 budgets, within these bounds)
+    VIEWER_GONE = 20.0     # s without any acknowledgement at all: the viewer is gone, end the stream
     REFINE_AFTER = 0.08    # s after the screen stops changing: offer it again at the frame rate...
     REFINE_FOR = 1.5       # ...until this long after the change,
     REFINE_INFLIGHT = 1    # ...with at most this many other frames on their way
@@ -581,6 +622,8 @@ class VideoSession:
         self.small_samples = 0
         self.rtt_bucket = now
         self.last_rtt = 0.0
+        self.srtt = 0.0    # smoothed round trip...
+        self.rttvar = 0.0  # ...and its mean deviation (jitter), as TCP keeps them
         self.inflight_bytes = 0
         self.acked_bytes = 0
         self.ack_log: collections.deque = collections.deque()  # (time, acked_bytes)
@@ -592,6 +635,8 @@ class VideoSession:
         self.clean_at = time.perf_counter()  # last frame sent with nothing else in flight
         self.probing_since = 0.0
         self.last_ack_at = time.perf_counter()
+        self.heard_at = self.last_ack_at  # last real acknowledgement (stall resets don't count)
+        self.enc_empty = 0  # pictures in a row the encoder took without giving anything back
         # bitrate in use (<= self.bitrate, the target); remote viewers ask to start low and climb
         start = float(req.get("start_mbps", 0) or 0) * 1e6
         self.rate = min(self.bitrate, max(self.MIN_BITRATE, start)) if start > 0 else self.bitrate
@@ -672,9 +717,12 @@ class VideoSession:
     def _on_ack(self, n: int):
         now = time.perf_counter()
         with self.fc:
-            if n <= self.acked or n > self.sent:
+            # A viewer can't have more than was sent; if its count runs ahead anyway, take it
+            # as "everything arrived" rather than ignore it for good (a stream stuck waiting).
+            n = min(n, self.sent)
+            if n <= self.acked:
                 return
-            self.last_ack_at = now
+            self.last_ack_at = self.heard_at = now
             got = 0
             full = False
             for k in range(self.acked + 1, n + 1):
@@ -687,6 +735,11 @@ class VideoSession:
                 if k == n and t is not None:
                     rtt = now - t
                     self.last_rtt = rtt
+                    if self.srtt:
+                        self.rttvar = 0.75 * self.rttvar + 0.25 * abs(rtt - self.srtt)
+                        self.srtt = 0.875 * self.srtt + 0.125 * rtt
+                    else:
+                        self.srtt = rtt
                     if now - self.rtt_bucket > self.RTT_BUCKET:
                         self.rtt_min = [float("inf")] + self.rtt_min[:-1]
                         self.rtt_small = [float("inf")] + self.rtt_small[:-1]
@@ -752,7 +805,19 @@ class VideoSession:
         return 0.04 if m == float("inf") else m
 
     def _budget(self) -> float:
-        return min(self.MAX_DELAY, self._base_rtt() + max(0.03, 2.0 / max(1, self.enc_fps)))
+        base = self._base_rtt()
+        # Jitter allowance: at most one more base round trip (at least 100 ms), so a
+        # backlog of our own can never pass for jitter and grow without end.
+        jitter = min(2.0 * self.rttvar, max(0.1, base))
+        return min(self.MAX_DELAY, base + max(0.03, 2.0 / max(1, self.enc_fps), jitter))
+
+    def _drain_limit(self) -> float:
+        """How long a drain may wait for the pipe to empty: a few round trips. A link
+        that stalls longer than that isn't drained - it would only freeze the picture."""
+        return min(2.0, max(0.25, 2.0 * self._base_rtt() + 4.0 * self.rttvar))
+
+    def _stall_limit(self) -> float:
+        return min(self.STALL_MAX, max(self.STALL_MIN, 4.0 * self._budget()))
 
     def _link_bytes(self) -> float:
         """Bytes the link delivers within one budget (0 = not measured yet). A few big
@@ -764,9 +829,11 @@ class VideoSession:
         inflight = self.sent - self.acked
         sampled = min(self.rtt_min) != float("inf")
         if self.probing_since:
-            # Draining: nothing new until all of it is acknowledged (bounded).
-            if inflight > 0 and now - self.probing_since < self.PROBE_MAX_WAIT:
+            # Draining: nothing new until all of it is acknowledged (briefly).
+            if inflight > 0 and now - self.probing_since < self._drain_limit():
                 return True
+            if inflight > 0:
+                self.clean_at = now  # it didn't empty in time: try again a while later
             self.probing_since = 0.0
         if inflight <= 0:
             # Into an empty pipe: its round trip has no backlog of ours in it (the base
@@ -774,7 +841,8 @@ class VideoSession:
             self.clean_at = now
             self.link_limited = False
             return False
-        if sampled and now - self.clean_at >= self.PROBE_EVERY:
+        every = self.PROBE_EVERY_REMOTE if self.remote else self.PROBE_EVERY
+        if sampled and now - self.clean_at >= every:
             self.probing_since = now
             return True
         if not sampled:
@@ -797,12 +865,19 @@ class VideoSession:
             while self.running.is_set() and self._congested(time.perf_counter()):
                 self.fc.wait(0.005)
                 now = time.perf_counter()
+                if now - self.heard_at > self.VIEWER_GONE and self.sent > self.acked:
+                    # Not one acknowledgement in all this time: the viewer is gone (an app
+                    # that dropped this connection without closing it). It reconnects if not.
+                    stats_log().info("%s no acknowledgements for %ds: ending", self.name, self.VIEWER_GONE)
+                    self.running.clear()
+                    break
                 # waiting since the last acknowledgement, or since the oldest frame went out
                 since = max(self.last_ack_at, self.send_times.get(self.acked + 1, now))
-                if now - since > self.STALL_RESET and self.sent > self.acked:
-                    # Nothing acknowledged for a long time: the viewer stopped acking (or
-                    # the link died). Forget what's in flight and go on with a keyframe.
-                    # Sooner would only pile more onto a link that's stuck.
+                if now - since > self._stall_limit() and self.sent > self.acked:
+                    # Nothing acknowledged for a while: the link stalled (or the viewer lost
+                    # count). Forget what's in flight and go on - the stream is reliable, so
+                    # nothing was lost and the viewer needs no keyframe; sending a little now
+                    # and then keeps the picture from freezing for as long as the stall lasts.
                     self.acked = self.sent
                     self.send_times.clear()
                     self.send_sizes.clear()
@@ -812,7 +887,6 @@ class VideoSession:
                     self.probing_since = 0.0
                     self.last_ack_at = now
                     self.stall_resets += 1
-                    self.keyframe.set()
                     break
         return time.perf_counter() - t0
 
@@ -863,13 +937,15 @@ class VideoSession:
         if jpeg:
             stats["picture"] = self._jpeg_describe(enc, self.jpeg_frame_level)
         send_packet(self.sock, PacketType.CONFIG, json.dumps({"stats": stats}).encode())
+        offered, self.mailbox.puts = self.mailbox.puts, 0
         if self.acks:
-            stats_log().info("%s rtt=%dms base=%dms budget=%dms inflight=%d frames/%dKB link=%dkbps "
-                             "rate=%dkbps fps=%d skipped=%d%% resets=%d%s", self.name, stats["rtt_ms"],
-                             stats["base_ms"], round(self._budget() * 1000), self.sent - self.acked,
+            stats_log().info("%s rtt=%dms base=%dms jitter=%dms budget=%dms inflight=%d frames/%dKB link=%dkbps "
+                             "rate=%dkbps fps=%d skipped=%d%% resets=%d cap=%s offered=%d%s", self.name,
+                             stats["rtt_ms"], stats["base_ms"], round(self.rttvar * 1000),
+                             round(self._budget() * 1000), self.sent - self.acked,
                              self.inflight_bytes // 1024, round(max(self.bw_max) * 8 / 1000),
                              stats["bitrate_kbps"], frames, stats["skipped"], self.stall_resets,
-                             " jpeg=" + stats["picture"] if jpeg else "")
+                             SHARED_CAPTURE.describe(), offered, " jpeg=" + stats["picture"] if jpeg else "")
 
     def _h264_rate(self, now: float, frac: float, goodput: float) -> float:
         """The encoder's bitrate. Every change starts over with a keyframe (a blurred
@@ -924,11 +1000,16 @@ class VideoSession:
         fit = self._jpeg_fit(JPEG_FRAME_S)
         roomy = self._jpeg_fit(JPEG_FRAME_S * JPEG_UP)
         level = self.jpeg_level
-        if level is None or level < fit:
+        if level is None:
             level = fit
+        elif level < fit:
+            # Down at once, but two levels per picture at most: one slow delivery (jitter)
+            # mustn't throw the picture down to a thumbnail and back up a second later.
+            level = min(fit, level + 2)
+            self.jpeg_up_at = now + 1.0
         elif level > roomy and now >= self.jpeg_up_at:
             level -= 1
-            self.jpeg_up_at = now + 0.25
+            self.jpeg_up_at = now + 0.4
         self.jpeg_level = level
         return level
 
@@ -946,58 +1027,73 @@ class VideoSession:
 
     def _capture_loop(self):
         while self.running.is_set():
-            self.restart_capture.clear()
-            fps = self.fps
-            # Windows composes (and WGC delivers) frames on display refreshes, so a push
-            # source gets a whole number of refreshes per frame: e.g. 60 fps asked on a
-            # 144 Hz panel -> every 2nd refresh = 72 fps. The encoder is told that rate.
-            hz = win32.refresh_rate()
-            k = max(1, int(hz / fps + 1e-6))
-            wgc_interval = max(1, int(k * 1000 / hz) - 1)
-            cap = SHARED_CAPTURE.acquire(self.mailbox.put, wgc_interval)
-            self.enc_fps = round(hz / k) if cap.push else fps
-            log.info("video: capture=%s codec=%s fps=%d (display %d Hz)", cap.backend, self.codec,
-                     self.enc_fps, hz)
             try:
-                if cap.push:
-                    # Frames arrive via the sink as Windows composes them. Once the screen
-                    # stops changing, the last one is offered again (see _still_offer).
-                    offered = 0.0
-                    step = 0.05
-                    while self.running.is_set() and not self.restart_capture.is_set():
-                        time.sleep(step)
-                        cap = SHARED_CAPTURE.check()
-                        if cap is None:
-                            break
-                        now = time.perf_counter()
-                        changed_at = max(cap.last_push, self.blurred_at)
-                        if cap.last_frame is not None and self._still_offer(now, changed_at, offered):
-                            offered = now
-                            self.mailbox.put(cap.last_frame)
-                        # finer steps while the picture is being sharpened at the frame rate
-                        step = 0.05 if now - changed_at > self.REFINE_FOR else \
-                            min(0.05, max(0.004, 0.5 / max(1, self.enc_fps)))
-                    continue
-                interval = 1.0 / fps
+                self._capture()
+            except Exception as e:  # noqa: BLE001 - a dead capture thread would freeze the picture for good
+                log.exception("capture")
+                stats_log().info("%s capture failed (%r): starting it again", self.name, e)
+                time.sleep(0.5)
+
+    def _capture(self):
+        """One capture run, until the stream ends or the frame rate changes."""
+        self.restart_capture.clear()
+        fps = self.fps
+        # Windows composes (and WGC delivers) frames on display refreshes, so a push
+        # source gets a whole number of refreshes per frame: e.g. 60 fps asked on a
+        # 144 Hz panel -> every 2nd refresh = 72 fps. The encoder is told that rate.
+        hz = win32.refresh_rate()
+        k = max(1, int(hz / fps + 1e-6))
+        wgc_interval = max(1, int(k * 1000 / hz) - 1)
+        cap = SHARED_CAPTURE.acquire(self.mailbox.put, wgc_interval)
+        self.enc_fps = round(hz / k) if cap.push else fps
+        log.info("video: capture=%s codec=%s fps=%d (display %d Hz)", cap.backend, self.codec,
+                 self.enc_fps, hz)
+        try:
+            if cap.push:
+                self._capture_push()
+            else:
+                self._capture_poll(fps)
+        finally:
+            SHARED_CAPTURE.release(self.mailbox.put)
+
+    def _capture_push(self):
+        """Frames arrive via the sink as Windows composes them. Once the screen stops
+        changing, the last one is offered again (see _still_offer)."""
+        offered = 0.0
+        step = 0.05
+        while self.running.is_set() and not self.restart_capture.is_set():
+            time.sleep(step)
+            cap = SHARED_CAPTURE.check()
+            if cap is None:
+                return
+            now = time.perf_counter()
+            changed_at = max(cap.last_push, self.blurred_at)
+            if cap.last_frame is not None and self._still_offer(now, changed_at, offered):
+                offered = now
+                self.mailbox.put(cap.last_frame)
+            # finer steps while the picture is being sharpened at the frame rate
+            step = 0.05 if now - changed_at > self.REFINE_FOR else \
+                min(0.05, max(0.004, 0.5 / max(1, self.enc_fps)))
+
+    def _capture_poll(self, fps: int):
+        interval = 1.0 / fps
+        next_t = time.perf_counter()
+        idle_resend = changed_at = 0.0
+        while self.running.is_set() and not self.restart_capture.is_set():
+            frame, changed = SHARED_CAPTURE.grab()
+            now = time.perf_counter()
+            if changed:
+                changed_at = now
+            if frame is not None and (changed or self._still_offer(now, max(changed_at, self.blurred_at),
+                                                                  idle_resend)):
+                idle_resend = now
+                self.mailbox.put(frame)
+            next_t += interval
+            delay = next_t - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            else:
                 next_t = time.perf_counter()
-                idle_resend = changed_at = 0.0
-                while self.running.is_set() and not self.restart_capture.is_set():
-                    frame, changed = SHARED_CAPTURE.grab()
-                    now = time.perf_counter()
-                    if changed:
-                        changed_at = now
-                    if frame is not None and (changed or self._still_offer(now, max(changed_at, self.blurred_at),
-                                                                          idle_resend)):
-                        idle_resend = now
-                        self.mailbox.put(frame)
-                    next_t += interval
-                    delay = next_t - time.perf_counter()
-                    if delay > 0:
-                        time.sleep(delay)
-                    else:
-                        next_t = time.perf_counter()
-            finally:
-                SHARED_CAPTURE.release(self.mailbox.put)
 
     def _still_offer(self, now: float, changed_at: float, offered: float) -> bool:
         """Offer the unchanged screen again? For a moment after it stops changing, at the
@@ -1098,7 +1194,20 @@ class VideoSession:
                     self.keyframe.clear()
                     enc.request_keyframe()
                 ptype = PacketType.H264 if enc.codec == "h264" else PacketType.JPEG
-                for pkt in enc.encode(frame):
+                pkts = enc.encode(frame)
+                self.enc_empty = 0 if pkts else self.enc_empty + 1
+                if self.enc_empty >= 8:
+                    # An encoder that takes pictures and gives nothing back would freeze the
+                    # picture for good: start a new one (it begins with a keyframe).
+                    stats_log().info("%s %s gave no output for %d pictures: restarting it", self.name,
+                                     enc.name, self.enc_empty)
+                    enc.close()
+                    enc = None
+                    self.enc_empty = 0
+                    self.keyframe.set()
+                    self.mailbox.repeat()
+                    continue
+                for pkt in pkts:
                     send_packet(self.sock, ptype, pkt)
                     self._sent(len(pkt), full)
                     if ptype == PacketType.JPEG:
