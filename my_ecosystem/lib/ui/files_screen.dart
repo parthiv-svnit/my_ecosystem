@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../app_state.dart';
 import '../core/constants.dart';
 import 'components.dart';
+import 'media_preview.dart';
 import 'theme.dart';
 import 'transfers_screen.dart';
 import 'widgets.dart';
@@ -263,6 +264,23 @@ class _FilesScreenState extends State<FilesScreen> {
     } catch (e) {
       if (mounted) showToast(context, _friendly(e));
     }
+  }
+
+  /// Shows a photo, video or song straight from the device, and lets the folder's other
+  /// ones be swiped to (in the order and filter on show).
+  void _preview(List<Map<String, dynamic>> shown, Map<String, dynamic> tapped) {
+    final items = <RemoteFile>[];
+    var index = 0;
+    for (final e in shown) {
+      final name = e['name'] as String;
+      if (e['dir'] == true || mediaKind(name) == null) continue;
+      if (identical(e, tapped)) index = items.length;
+      items.add(RemoteFile(
+          peerId: widget.peer.id, path: e['path'] as String, name: name, size: (e['size'] as num).toInt()));
+    }
+    if (items.isEmpty) return;
+    Navigator.push(
+        context, MaterialPageRoute(builder: (_) => MediaPreviewScreen(peer: widget.peer, items: items, index: index)));
   }
 
   Future<void> _download() async {
@@ -598,7 +616,9 @@ class _FilesScreenState extends State<FilesScreen> {
             color: sel ? AppColors.accentSoft : Colors.transparent,
             child: InkWell(
               onTap: () {
-                if (_selected.isNotEmpty || !dir) {
+                if (_selected.isEmpty && !dir && mediaKind(name) != null) {
+                  _preview(shown, e);
+                } else if (_selected.isNotEmpty || !dir) {
                   _toggle(path);
                 } else {
                   _open(path, name: name);
